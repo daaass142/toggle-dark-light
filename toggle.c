@@ -514,9 +514,134 @@ bool AutoStart(bool change, bool startup)
 
 // ======================== 自定义按键绑定（Raw Input） ========================
 
+static void FormatHexBytes(const BYTE *data, UINT len, TCHAR *buf, size_t bufLen);
+
+static BOOL GetConfigIniPath(TCHAR *outPath, size_t outLen)
+{
+	if (!outPath || outLen < 16) return FALSE;
+	TCHAR modulePath[MAX_PATH] = TEXT("");
+	DWORD len = GetModuleFileName(NULL, modulePath, MAX_PATH);
+	if (len == 0 || len >= MAX_PATH) return FALSE;
+
+	TCHAR *lastSlash = _tcsrchr(modulePath, TEXT('\\'));
+	if (!lastSlash) return FALSE;
+	*(lastSlash + 1) = TEXT('\0');
+
+	_sntprintf(outPath, outLen, TEXT("%stoggle.ini"), modulePath);
+	outPath[outLen - 1] = TEXT('\0');
+	return TRUE;
+}
+
+static UINT ParseHexBytes(const TCHAR *hexStr, BYTE *out, UINT maxLen)
+{
+	if (!hexStr || !out || maxLen == 0) return 0;
+	UINT count = 0;
+	const TCHAR *p = hexStr;
+	while (*p && count < maxLen)
+	{
+		while (*p == TEXT(' ') || *p == TEXT('\t')) p++;
+		if (!*p) break;
+		TCHAR *end = NULL;
+		unsigned long val = _tcstoul(p, &end, 16);
+		if (end == p) break;
+		out[count++] = (BYTE)(val & 0xFF);
+		p = end;
+	}
+	return count;
+}
+
+static BOOL WriteIniUInt(const TCHAR *iniPath, const TCHAR *section, const TCHAR *key, unsigned int val)
+{
+	TCHAR buf[32];
+	_sntprintf(buf, sizeof(buf) / sizeof(buf[0]), TEXT("%u"), val);
+	return WritePrivateProfileString(section, key, buf, iniPath);
+}
+
+static BOOL SaveColorPrevalenceToConfig(DWORD value)
+{
+	TCHAR iniPath[MAX_PATH] = TEXT("");
+	if (GetConfigIniPath(iniPath, sizeof(iniPath) / sizeof(iniPath[0])))
+	{
+		if (WriteIniUInt(iniPath, TEXT("Theme"), TEXT("SavedColorPrevalence"), (unsigned int)value))
+		{
+			return TRUE;
+		}
+	}
+	if (!gbPortable)
+	{
+		HKEY hAppKey = NULL;
+		if (RegCreateKeyEx(HKEY_CURRENT_USER, TEXT("SOFTWARE\\danielgjackson\\" TITLE_SAFE), 0, NULL, 0, KEY_SET_VALUE, NULL, &hAppKey, NULL) == ERROR_SUCCESS)
+		{
+			RegSetValueEx(hAppKey, TEXT("SavedColorPrevalence"), 0, REG_DWORD, (const BYTE *)&value, sizeof(value));
+			RegCloseKey(hAppKey);
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+static BOOL LoadColorPrevalenceFromConfig(DWORD *outValue)
+{
+	if (!outValue) return FALSE;
+	TCHAR iniPath[MAX_PATH] = TEXT("");
+	if (GetConfigIniPath(iniPath, sizeof(iniPath) / sizeof(iniPath[0])))
+	{
+		int val = GetPrivateProfileInt(TEXT("Theme"), TEXT("SavedColorPrevalence"), -1, iniPath);
+		if (val == 0 || val == 1)
+		{
+			*outValue = (DWORD)val;
+			return TRUE;
+		}
+	}
+	if (!gbPortable)
+	{
+		DWORD saved = 0;
+		DWORD cbSaved = sizeof(saved);
+		if (RegGetValue(HKEY_CURRENT_USER, TEXT("SOFTWARE\\danielgjackson\\" TITLE_SAFE), TEXT("SavedColorPrevalence"), RRF_RT_REG_DWORD, NULL, &saved, &cbSaved) == ERROR_SUCCESS)
+		{
+			*outValue = saved;
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
 static void LoadKeyBinding(void)
 {
 	memset(&gKeyBinding, 0, sizeof(gKeyBinding));
+
+	// 优先从 exe 同目录 toggle.ini 加载（真正便携、记事本可读）
+	TCHAR iniPath[MAX_PATH] = TEXT("");
+	if (GetConfigIniPath(iniPath, sizeof(iniPath) / sizeof(iniPath[0])))
+	{
+		UINT type = (UINT)GetPrivateProfileInt(TEXT("KeyBinding"), TEXT("Type"), 0, iniPath);
+		if (type > BIND_NONE && type <= BIND_HID)
+		{
+			gKeyBinding.magic = BIND_REG_MAGIC;
+			gKeyBinding.version = BIND_REG_VERSION;
+			gKeyBinding.type = type;
+			gKeyBinding.vk = (uint16_t)GetPrivateProfileInt(TEXT("KeyBinding"), TEXT("VK"), 0, iniPath);
+			gKeyBinding.makeCode = (uint16_t)GetPrivateProfileInt(TEXT("KeyBinding"), TEXT("MakeCode"), 0, iniPath);
+			gKeyBinding.keyFlags = (uint16_t)GetPrivateProfileInt(TEXT("KeyBinding"), TEXT("KeyFlags"), 0, iniPath);
+			gKeyBinding.mouseButtonFlags = (uint16_t)GetPrivateProfileInt(TEXT("KeyBinding"), TEXT("MouseButtonFlags"), 0, iniPath);
+			gKeyBinding.usagePage = (uint16_t)GetPrivateProfileInt(TEXT("KeyBinding"), TEXT("UsagePage"), 0, iniPath);
+			gKeyBinding.usage = (uint16_t)GetPrivateProfileInt(TEXT("KeyBinding"), TEXT("Usage"), 0, iniPath);
+			gKeyBinding.vendorId = (uint32_t)GetPrivateProfileInt(TEXT("KeyBinding"), TEXT("VendorId"), 0, iniPath);
+			gKeyBinding.productId = (uint32_t)GetPrivateProfileInt(TEXT("KeyBinding"), TEXT("ProductId"), 0, iniPath);
+
+			TCHAR hexBuf[MAX_HID_DATA_BYTES * 4 + 8] = TEXT("");
+			GetPrivateProfileString(TEXT("KeyBinding"), TEXT("Data"), TEXT(""), hexBuf, (DWORD)(sizeof(hexBuf) / sizeof(hexBuf[0])), iniPath);
+			gKeyBinding.dataLen = ParseHexBytes(hexBuf, gKeyBinding.data, MAX_HID_DATA_BYTES);
+			return;
+		}
+		if (GetFileAttributes(iniPath) != INVALID_FILE_ATTRIBUTES)
+		{
+			// ini 文件已存在但 Type=0，说明用户已显式清除绑定
+			return;
+		}
+	}
+
+	// 若同目录无 toggle.ini，则兼容读取旧版注册表配置
 	if (gbPortable) return;
 
 	HKEY hKeyMain = HKEY_CURRENT_USER;
@@ -538,6 +663,35 @@ static void LoadKeyBinding(void)
 
 static void SaveKeyBinding(const KeyBinding *binding)
 {
+	// 优先写入 exe 同目录 toggle.ini；只有目录不可写时才回退到注册表
+	TCHAR iniPath[MAX_PATH] = TEXT("");
+	if (GetConfigIniPath(iniPath, sizeof(iniPath) / sizeof(iniPath[0])))
+	{
+		BOOL ok = TRUE;
+		if (binding && binding->type != BIND_NONE)
+		{
+			TCHAR hexBuf[MAX_HID_DATA_BYTES * 3 + 4] = TEXT("");
+			FormatHexBytes(binding->data, binding->dataLen > MAX_HID_DATA_BYTES ? MAX_HID_DATA_BYTES : binding->dataLen,
+				hexBuf, sizeof(hexBuf) / sizeof(hexBuf[0]));
+
+			ok = ok && WriteIniUInt(iniPath, TEXT("KeyBinding"), TEXT("Type"), (unsigned int)binding->type);
+			ok = ok && WriteIniUInt(iniPath, TEXT("KeyBinding"), TEXT("VK"), (unsigned int)binding->vk);
+			ok = ok && WriteIniUInt(iniPath, TEXT("KeyBinding"), TEXT("MakeCode"), (unsigned int)binding->makeCode);
+			ok = ok && WriteIniUInt(iniPath, TEXT("KeyBinding"), TEXT("KeyFlags"), (unsigned int)binding->keyFlags);
+			ok = ok && WriteIniUInt(iniPath, TEXT("KeyBinding"), TEXT("MouseButtonFlags"), (unsigned int)binding->mouseButtonFlags);
+			ok = ok && WriteIniUInt(iniPath, TEXT("KeyBinding"), TEXT("UsagePage"), (unsigned int)binding->usagePage);
+			ok = ok && WriteIniUInt(iniPath, TEXT("KeyBinding"), TEXT("Usage"), (unsigned int)binding->usage);
+			ok = ok && WriteIniUInt(iniPath, TEXT("KeyBinding"), TEXT("VendorId"), (unsigned int)binding->vendorId);
+			ok = ok && WriteIniUInt(iniPath, TEXT("KeyBinding"), TEXT("ProductId"), (unsigned int)binding->productId);
+			ok = ok && WritePrivateProfileString(TEXT("KeyBinding"), TEXT("Data"), hexBuf, iniPath);
+		}
+		else
+		{
+			ok = WritePrivateProfileString(TEXT("KeyBinding"), NULL, NULL, iniPath);
+		}
+		if (ok) return;
+	}
+
 	if (gbPortable) return;
 
 	HKEY hKeyMain = HKEY_CURRENT_USER;
@@ -1600,15 +1754,7 @@ BOOL SetLightDark(DWORD light)
 		{
 			gSavedColorPrevalence = curPrev;
 			gbSavedColorPrevalenceValid = TRUE;
-			if (!gbPortable)
-			{
-				HKEY hAppKey = NULL;
-				if (RegCreateKeyEx(hKeyMain, TEXT("SOFTWARE\\danielgjackson\\" TITLE_SAFE), 0, NULL, 0, KEY_SET_VALUE, NULL, &hAppKey, NULL) == ERROR_SUCCESS)
-				{
-					RegSetValueEx(hAppKey, TEXT("SavedColorPrevalence"), 0, REG_DWORD, (const BYTE *)&curPrev, sizeof(curPrev));
-					RegCloseKey(hAppKey);
-				}
-			}
+			SaveColorPrevalenceToConfig(curPrev);
 		}
 		DWORD offVal = 0;
 		lErrorCode = RegSetValueEx(hKey, valueColorPrevalence, 0, REG_DWORD, (const BYTE *)&offVal, sizeof(offVal));
@@ -1621,16 +1767,10 @@ BOOL SetLightDark(DWORD light)
 		{
 			restoreVal = gSavedColorPrevalence;
 		}
-		else if (!gbPortable)
+		else if (LoadColorPrevalenceFromConfig(&restoreVal))
 		{
-			DWORD saved = 0;
-			DWORD cbSaved = sizeof(saved);
-			if (RegGetValue(hKeyMain, TEXT("SOFTWARE\\danielgjackson\\" TITLE_SAFE), TEXT("SavedColorPrevalence"), RRF_RT_REG_DWORD, NULL, &saved, &cbSaved) == ERROR_SUCCESS)
-			{
-				restoreVal = saved;
-				gSavedColorPrevalence = saved;
-				gbSavedColorPrevalenceValid = TRUE;
-			}
+			gSavedColorPrevalence = restoreVal;
+			gbSavedColorPrevalenceValid = TRUE;
 		}
 		lErrorCode = RegSetValueEx(hKey, valueColorPrevalence, 0, REG_DWORD, (const BYTE *)&restoreVal, sizeof(restoreVal));
 	}
@@ -1720,10 +1860,13 @@ void ToggleDarkLight(BOOL notify)
 
 void DumpDebug(FILE *file)
 {
+	TCHAR iniPath[MAX_PATH] = TEXT("");
 	TCHAR bindText[256] = TEXT("");
+	GetConfigIniPath(iniPath, sizeof(iniPath) / sizeof(iniPath[0]));
 	FormatKeyBinding(&gKeyBinding, bindText, sizeof(bindText) / sizeof(bindText[0]));
 
 	_ftprintf(file, TEXT("Version=%d.%d.%d.%d\n"), gVersion[0], gVersion[1], gVersion[2], gVersion[3]);
+	_ftprintf(file, TEXT("ConfigIniPath=%s\n"), iniPath);
 	_ftprintf(file, TEXT("IsLight=%d\n"), IsLight());
 	_ftprintf(file, TEXT("Portable=%d\n"), gbPortable ? 1 : 0);
 	_ftprintf(file, TEXT("AutoStart=%d\n"), gbPortable ? 0 : (AutoStart(false, false) ? 1 : 0));
