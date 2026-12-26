@@ -7,6 +7,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -25,3 +28,17 @@ jobs:
           name: toggle-exe
           path: toggle.exe
           if-no-files-found: error
+
+      - name: Publish direct toggle.exe to latest Release
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "latest-dev"
+          $exists = gh release view $tag 2>$null
+          if (-not $exists) {
+            gh release create $tag toggle.exe --title "最新便携版 toggle.exe（自动构建）" --notes "由 GitHub Actions 自动构建的裸单文件便携版 toggle.exe，可直接下载运行（无需解压）。"
+          } else {
+            gh release upload $tag toggle.exe --clobber
+          }
