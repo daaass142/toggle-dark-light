@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <time.h>
 #include <io.h>
 
@@ -56,6 +57,41 @@
 #define IDM_DEBUG		103
 #define IDM_ABOUT		104
 #define IDM_EXIT		105
+#define IDM_BINDKEY		106
+
+#define MAX_REGISTERED_RIDS	64
+#define MAX_HID_DATA_BYTES	16
+#define BIND_REG_MAGIC		0x54444C4B	// 'TDLK'
+#define BIND_REG_VERSION	1
+#define BIND_REG_VALUE		TEXT("CustomKeyBinding")
+#define BIND_DLG_CLASS		TEXT("ToggleBindKeyDlg")
+#define IDC_BIND_STATUS		201
+#define IDC_BIND_SAVE		202
+#define IDC_BIND_CLEAR		203
+#define IDC_BIND_CANCEL		204
+
+typedef enum {
+	BIND_NONE = 0,
+	BIND_KEYBOARD = 1,
+	BIND_MOUSE = 2,
+	BIND_HID = 3
+} BindType;
+
+typedef struct {
+	uint32_t magic;
+	uint32_t version;
+	uint32_t type;				// BindType
+	uint16_t vk;				// 键盘虚拟键码
+	uint16_t makeCode;			// 键盘扫描码
+	uint16_t keyFlags;			// RI_KEY_E0 | RI_KEY_E1
+	uint16_t mouseButtonFlags;	// RI_MOUSE_*_DOWN
+	uint16_t usagePage;			// HID Usage Page
+	uint16_t usage;				// HID Usage
+	uint32_t vendorId;			// HID Vendor ID
+	uint32_t productId;			// HID Product ID
+	uint32_t dataLen;			// HID 特征字节长度
+	uint8_t  data[MAX_HID_DATA_BYTES];
+} KeyBinding;
 
 // Hacky global state
 HINSTANCE ghInstance = NULL;
@@ -76,6 +112,16 @@ BOOL gbExiting = FALSE;
 HANDLE ghStartEvent = NULL;		// Event for single instance
 TCHAR gUserAgent[128] = USER_AGENT_BASE;
 int gVersion[4] = { 0, 0, 0, 0 };
+
+// 自定义按键绑定（基于按需注册的 Raw Input，空闲零钩子开销）
+KeyBinding gKeyBinding = { 0 };
+KeyBinding gPendingBinding = { 0 };
+BOOL gbRecordingKey = FALSE;
+BOOL gbKeyHeld = FALSE;
+HWND ghWndBindDlg = NULL;
+HWND ghBindStatus = NULL;
+RAWINPUTDEVICE gRegisteredRids[MAX_REGISTERED_RIDS];
+UINT gRegisteredRidCount = 0;
 
 NOTIFYICONDATA nid = {0};
 
@@ -418,6 +464,517 @@ bool AutoStart(bool change, bool startup)
 }
 
 
+// ======================== 自定义按键绑定（Raw Input） ========================
+
+static void LoadKeyBinding(void)
+{
+	memset(&gKeyBinding, 0, sizeof(gKeyBinding));
+	if (gbPortable) return;
+
+	HKEY hKeyMain = HKEY_CURRENT_USER;
+	const TCHAR *subKey = TEXT("SOFTWARE\\danielgjackson\\" TITLE_SAFE);
+	KeyBinding loaded = { 0 };
+	DWORD cbData = sizeof(loaded);
+	DWORD dwType = 0;
+	LSTATUS status = RegGetValue(hKeyMain, subKey, BIND_REG_VALUE, RRF_RT_REG_BINARY, &dwType, &loaded, &cbData);
+	if (status == ERROR_SUCCESS &&
+		cbData == sizeof(KeyBinding) &&
+		loaded.magic == BIND_REG_MAGIC &&
+		loaded.version == BIND_REG_VERSION &&
+		loaded.type <= BIND_HID)
+	{
+		if (loaded.dataLen > MAX_HID_DATA_BYTES) loaded.dataLen = MAX_HID_DATA_BYTES;
+		gKeyBinding = loaded;
+	}
+}
+
+static void SaveKeyBinding(const KeyBinding *binding)
+{
+	if (gbPortable) return;
+
+	HKEY hKeyMain = HKEY_CURRENT_USER;
+	const TCHAR *subKey = TEXT("SOFTWARE\\danielgjackson\\" TITLE_SAFE);
+	HKEY hKey = NULL;
+	DWORD dwDisposition = 0;
+	LSTATUS status = RegCreateKeyEx(hKeyMain, subKey, 0, NULL, 0, KEY_SET_VALUE, NULL, &hKey, &dwDisposition);
+	if (status != ERROR_SUCCESS) return;
+
+	if (binding && binding->type != BIND_NONE)
+	{
+		KeyBinding toSave = *binding;
+		toSave.magic = BIND_REG_MAGIC;
+		toSave.version = BIND_REG_VERSION;
+		if (toSave.dataLen > MAX_HID_DATA_BYTES) toSave.dataLen = MAX_HID_DATA_BYTES;
+		RegSetValueEx(hKey, BIND_REG_VALUE, 0, REG_BINARY, (const BYTE *)&toSave, (DWORD)sizeof(toSave));
+	}
+	else
+	{
+		RegDeleteValue(hKey, BIND_REG_VALUE);
+	}
+	RegCloseKey(hKey);
+}
+
+static void FormatKeyBinding(const KeyBinding *binding, TCHAR *buf, size_t bufLen)
+{
+	if (!buf || bufLen == 0) return;
+	if (!binding || binding->type == BIND_NONE)
+	{
+		_sntprintf(buf, bufLen, TEXT("未绑定（仅默认 Win+Shift+D）"));
+		return;
+	}
+
+	if (binding->type == BIND_KEYBOARD)
+	{
+		TCHAR keyName[64] = TEXT("");
+		if (binding->makeCode != 0)
+		{
+			LONG lParam = (LONG)(binding->makeCode << 16);
+			if (binding->keyFlags & RI_KEY_E0) lParam |= (1L << 24);
+			GetKeyNameText(lParam, keyName, (int)(sizeof(keyName) / sizeof(keyName[0])));
+		}
+		if (keyName[0] != TEXT('\0'))
+		{
+			_sntprintf(buf, bufLen, TEXT("键盘：%s（VK=0x%02X，SC=0x%02X）"), keyName, binding->vk, binding->makeCode);
+		}
+		else
+		{
+			_sntprintf(buf, bufLen, TEXT("键盘：VK=0x%02X，SC=0x%02X，Flags=0x%02X"), binding->vk, binding->makeCode, binding->keyFlags);
+		}
+		return;
+	}
+
+	if (binding->type == BIND_MOUSE)
+	{
+		const TCHAR *btnName = TEXT("鼠标按键");
+		switch (binding->mouseButtonFlags)
+		{
+		case RI_MOUSE_MIDDLE_BUTTON_DOWN:  btnName = TEXT("鼠标中键"); break;
+		case RI_MOUSE_RIGHT_BUTTON_DOWN:   btnName = TEXT("鼠标右键"); break;
+		case RI_MOUSE_BUTTON_4_DOWN:       btnName = TEXT("鼠标侧键 1 (XButton1)"); break;
+		case RI_MOUSE_BUTTON_5_DOWN:       btnName = TEXT("鼠标侧键 2 (XButton2)"); break;
+		case RI_MOUSE_LEFT_BUTTON_DOWN:    btnName = TEXT("鼠标左键"); break;
+		default: break;
+		}
+		_sntprintf(buf, bufLen, TEXT("%s（Flags=0x%04X）"), btnName, binding->mouseButtonFlags);
+		return;
+	}
+
+	if (binding->type == BIND_HID)
+	{
+		_sntprintf(buf, bufLen, TEXT("HID 按键（UP=0x%02X U=0x%02X VID=%04X PID=%04X）"),
+			(unsigned int)binding->usagePage, (unsigned int)binding->usage,
+			(unsigned int)binding->vendorId, (unsigned int)binding->productId);
+		return;
+	}
+
+	_sntprintf(buf, bufLen, TEXT("未知按键"));
+}
+
+static void UnregisterAllRawInput(void)
+{
+	if (gRegisteredRidCount == 0) return;
+
+	RAWINPUTDEVICE removeList[MAX_REGISTERED_RIDS];
+	for (UINT i = 0; i < gRegisteredRidCount; i++)
+	{
+		removeList[i].usUsagePage = gRegisteredRids[i].usUsagePage;
+		removeList[i].usUsage = gRegisteredRids[i].usUsage;
+		removeList[i].dwFlags = RIDEV_REMOVE;
+		removeList[i].hwndTarget = NULL;
+	}
+	RegisterRawInputDevices(removeList, gRegisteredRidCount, sizeof(RAWINPUTDEVICE));
+	gRegisteredRidCount = 0;
+}
+
+static BOOL AddUniqueRid(RAWINPUTDEVICE *list, UINT *count, USHORT usagePage, USHORT usage, HWND hwnd)
+{
+	if (*count >= MAX_REGISTERED_RIDS) return FALSE;
+	for (UINT i = 0; i < *count; i++)
+	{
+		if (list[i].usUsagePage == usagePage && list[i].usUsage == usage)
+		{
+			return TRUE;
+		}
+	}
+	list[*count].usUsagePage = usagePage;
+	list[*count].usUsage = usage;
+	list[*count].dwFlags = RIDEV_INPUTSINK;
+	list[*count].hwndTarget = hwnd;
+	(*count)++;
+	return TRUE;
+}
+
+// 空闲时按需注册：仅监听已绑定的那一类设备，保证最低开销
+static void RegisterActiveRawInput(HWND hwnd)
+{
+	UnregisterAllRawInput();
+	if (gKeyBinding.type == BIND_NONE) return;
+
+	RAWINPUTDEVICE list[MAX_REGISTERED_RIDS];
+	UINT count = 0;
+
+	if (gKeyBinding.type == BIND_KEYBOARD)
+	{
+		AddUniqueRid(list, &count, 0x01, 0x06, hwnd);
+	}
+	else if (gKeyBinding.type == BIND_MOUSE)
+	{
+		AddUniqueRid(list, &count, 0x01, 0x02, hwnd);
+	}
+	else if (gKeyBinding.type == BIND_HID)
+	{
+		AddUniqueRid(list, &count, gKeyBinding.usagePage, gKeyBinding.usage, hwnd);
+	}
+
+	if (count > 0 && RegisterRawInputDevices(list, count, sizeof(RAWINPUTDEVICE)))
+	{
+		memcpy(gRegisteredRids, list, count * sizeof(RAWINPUTDEVICE));
+		gRegisteredRidCount = count;
+	}
+	else if (count > 0)
+	{
+		_ftprintf(stderr, TEXT("ERROR: RegisterRawInputDevices() failed: 0x%08x\n"), GetLastError());
+	}
+}
+
+// 录制时临时注册全量输入设备（键盘、鼠标、多媒体键及当前所有 HID 设备）
+static void RegisterRecordingRawInput(HWND hwnd)
+{
+	UnregisterAllRawInput();
+
+	RAWINPUTDEVICE list[MAX_REGISTERED_RIDS];
+	UINT count = 0;
+
+	AddUniqueRid(list, &count, 0x01, 0x06, hwnd);	// 键盘
+	AddUniqueRid(list, &count, 0x01, 0x02, hwnd);	// 鼠标
+	AddUniqueRid(list, &count, 0x0C, 0x01, hwnd);	// Consumer Control（多媒体/系统功能键）
+
+	UINT numDevices = 0;
+	if (GetRawInputDeviceList(NULL, &numDevices, sizeof(RAWINPUTDEVICELIST)) == 0 && numDevices > 0)
+	{
+		PRAWINPUTDEVICELIST pDevices = (PRAWINPUTDEVICELIST)malloc(numDevices * sizeof(RAWINPUTDEVICELIST));
+		if (pDevices)
+		{
+			if (GetRawInputDeviceList(pDevices, &numDevices, sizeof(RAWINPUTDEVICELIST)) != (UINT)-1)
+			{
+				for (UINT i = 0; i < numDevices; i++)
+				{
+					if (pDevices[i].dwType != RIM_TYPEHID) continue;
+					RID_DEVICE_INFO info;
+					UINT infoSize = sizeof(info);
+					info.cbSize = sizeof(info);
+					if (GetRawInputDeviceInfo(pDevices[i].hDevice, RIDI_DEVICEINFO, &info, &infoSize) != (UINT)-1)
+					{
+						if (info.hid.usUsagePage != 0)
+						{
+							AddUniqueRid(list, &count, info.hid.usUsagePage, info.hid.usUsage, hwnd);
+						}
+					}
+				}
+			}
+			free(pDevices);
+		}
+	}
+
+	if (count > 0 && RegisterRawInputDevices(list, count, sizeof(RAWINPUTDEVICE)))
+	{
+		memcpy(gRegisteredRids, list, count * sizeof(RAWINPUTDEVICE));
+		gRegisteredRidCount = count;
+	}
+}
+
+static BOOL IsAllZeroBytes(const BYTE *data, UINT len)
+{
+	for (UINT i = 0; i < len; i++)
+	{
+		if (data[i] != 0) return FALSE;
+	}
+	return TRUE;
+}
+
+static void HandleRawInput(HWND hwnd, LPARAM lParam)
+{
+	UINT dwSize = 0;
+	if (GetRawInputData((HRAWINPUT)lParam, RID_INPUT, NULL, &dwSize, sizeof(RAWINPUTHEADER)) != 0 || dwSize == 0)
+	{
+		return;
+	}
+
+	BYTE stackBuf[128];
+	BYTE *pBuf = stackBuf;
+	if (dwSize > sizeof(stackBuf))
+	{
+		pBuf = (BYTE *)malloc(dwSize);
+		if (!pBuf) return;
+	}
+
+	if (GetRawInputData((HRAWINPUT)lParam, RID_INPUT, pBuf, &dwSize, sizeof(RAWINPUTHEADER)) != dwSize)
+	{
+		if (pBuf != stackBuf) free(pBuf);
+		return;
+	}
+
+	RAWINPUT *raw = (RAWINPUT *)pBuf;
+
+	if (gbRecordingKey)
+	{
+		KeyBinding captured = { 0 };
+		BOOL gotValid = FALSE;
+
+		if (raw->header.dwType == RIM_TYPEKEYBOARD)
+		{
+			const RAWKEYBOARD *kb = &raw->data.keyboard;
+			if (!(kb->Flags & RI_KEY_BREAK) && kb->VKey != VK_ESCAPE)
+			{
+				captured.type = BIND_KEYBOARD;
+				captured.vk = kb->VKey;
+				captured.makeCode = kb->MakeCode;
+				captured.keyFlags = (USHORT)(kb->Flags & (RI_KEY_E0 | RI_KEY_E1));
+				gotValid = TRUE;
+			}
+		}
+		else if (raw->header.dwType == RIM_TYPEMOUSE)
+		{
+			USHORT btnFlags = raw->data.mouse.usButtonFlags;
+			USHORT downMask = btnFlags & (
+				RI_MOUSE_RIGHT_BUTTON_DOWN |
+				RI_MOUSE_MIDDLE_BUTTON_DOWN |
+				RI_MOUSE_BUTTON_4_DOWN |
+				RI_MOUSE_BUTTON_5_DOWN);
+			if (downMask != 0)
+			{
+				captured.type = BIND_MOUSE;
+				captured.mouseButtonFlags = downMask;
+				gotValid = TRUE;
+			}
+		}
+		else if (raw->header.dwType == RIM_TYPEHID)
+		{
+			const RAWHID *hid = &raw->data.hid;
+			if (hid->dwCount > 0 && hid->dwSizeHid > 0)
+			{
+				UINT copyLen = hid->dwSizeHid < MAX_HID_DATA_BYTES ? hid->dwSizeHid : MAX_HID_DATA_BYTES;
+				if (!IsAllZeroBytes(hid->bRawData, copyLen))
+				{
+					RID_DEVICE_INFO info;
+					UINT infoSize = sizeof(info);
+					info.cbSize = sizeof(info);
+					if (GetRawInputDeviceInfo(raw->header.hDevice, RIDI_DEVICEINFO, &info, &infoSize) != (UINT)-1)
+					{
+						captured.type = BIND_HID;
+						captured.usagePage = info.hid.usUsagePage;
+						captured.usage = info.hid.usUsage;
+						captured.vendorId = info.hid.dwVendorId;
+						captured.productId = info.hid.dwProductId;
+						captured.dataLen = copyLen;
+						memcpy(captured.data, hid->bRawData, copyLen);
+						gotValid = TRUE;
+					}
+				}
+			}
+		}
+
+		if (gotValid)
+		{
+			gPendingBinding = captured;
+			if (ghBindStatus)
+			{
+				TCHAR statusText[256] = TEXT("");
+				TCHAR keyText[192] = TEXT("");
+				FormatKeyBinding(&gPendingBinding, keyText, sizeof(keyText) / sizeof(keyText[0]));
+				_sntprintf(statusText, sizeof(statusText) / sizeof(statusText[0]), TEXT("已捕获：%s\r\n点击“保存”生效。"), keyText);
+				SetWindowText(ghBindStatus, statusText);
+			}
+		}
+	}
+	else if (gKeyBinding.type != BIND_NONE)
+	{
+		if (gKeyBinding.type == BIND_MOUSE && raw->header.dwType == RIM_TYPEMOUSE)
+		{
+			USHORT btnFlags = raw->data.mouse.usButtonFlags;
+			if (btnFlags != 0 && (btnFlags & gKeyBinding.mouseButtonFlags) != 0)
+			{
+				ToggleDarkLight(TRUE);
+			}
+		}
+		else if (gKeyBinding.type == BIND_KEYBOARD && raw->header.dwType == RIM_TYPEKEYBOARD)
+		{
+			const RAWKEYBOARD *kb = &raw->data.keyboard;
+			USHORT extFlags = (USHORT)(kb->Flags & (RI_KEY_E0 | RI_KEY_E1));
+			BOOL match = (gKeyBinding.makeCode != 0)
+				? (kb->MakeCode == gKeyBinding.makeCode && extFlags == gKeyBinding.keyFlags)
+				: (kb->VKey == gKeyBinding.vk);
+			if (match)
+			{
+				if (kb->Flags & RI_KEY_BREAK)
+				{
+					gbKeyHeld = FALSE;
+				}
+				else if (!gbKeyHeld)
+				{
+					gbKeyHeld = TRUE;
+					ToggleDarkLight(TRUE);
+				}
+			}
+		}
+		else if (gKeyBinding.type == BIND_HID && raw->header.dwType == RIM_TYPEHID)
+		{
+			const RAWHID *hid = &raw->data.hid;
+			if (hid->dwCount > 0 && hid->dwSizeHid >= gKeyBinding.dataLen)
+			{
+				BOOL dataMatch = (memcmp(hid->bRawData, gKeyBinding.data, gKeyBinding.dataLen) == 0);
+				if (!dataMatch)
+				{
+					// 兼容带 Report ID 的抬起包（首字节非零但其余字节清零）及不同键位报文
+					gbKeyHeld = FALSE;
+				}
+				else if (!gbKeyHeld)
+				{
+					RID_DEVICE_INFO info;
+					UINT infoSize = sizeof(info);
+					info.cbSize = sizeof(info);
+					if (GetRawInputDeviceInfo(raw->header.hDevice, RIDI_DEVICEINFO, &info, &infoSize) != (UINT)-1 &&
+						info.hid.usUsagePage == gKeyBinding.usagePage &&
+						info.hid.usUsage == gKeyBinding.usage &&
+						info.hid.dwVendorId == gKeyBinding.vendorId &&
+						info.hid.dwProductId == gKeyBinding.productId)
+					{
+						gbKeyHeld = TRUE;
+						ToggleDarkLight(TRUE);
+					}
+				}
+			}
+		}
+	}
+
+	if (pBuf != stackBuf) free(pBuf);
+	(void)hwnd;
+}
+
+static LRESULT CALLBACK BindKeyDlgProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+	switch (message)
+	{
+	case WM_COMMAND:
+		switch (LOWORD(wParam))
+		{
+		case IDC_BIND_SAVE:
+			gKeyBinding = gPendingBinding;
+			SaveKeyBinding(&gKeyBinding);
+			gbKeyHeld = FALSE;
+			DestroyWindow(hwnd);
+			return 0;
+		case IDC_BIND_CLEAR:
+			memset(&gKeyBinding, 0, sizeof(gKeyBinding));
+			memset(&gPendingBinding, 0, sizeof(gPendingBinding));
+			SaveKeyBinding(NULL);
+			gbKeyHeld = FALSE;
+			DestroyWindow(hwnd);
+			return 0;
+		case IDC_BIND_CANCEL:
+			DestroyWindow(hwnd);
+			return 0;
+		}
+		break;
+
+	case WM_KEYDOWN:
+		if (wParam == VK_ESCAPE)
+		{
+			DestroyWindow(hwnd);
+			return 0;
+		}
+		break;
+
+	case WM_CLOSE:
+		DestroyWindow(hwnd);
+		return 0;
+
+	case WM_DESTROY:
+		gbRecordingKey = FALSE;
+		ghWndBindDlg = NULL;
+		ghBindStatus = NULL;
+		RegisterActiveRawInput(ghWndMain);
+		return 0;
+	}
+	return DefWindowProc(hwnd, message, wParam, lParam);
+}
+
+static void ShowBindKeyDialog(HWND hwndParent)
+{
+	if (ghWndBindDlg && IsWindow(ghWndBindDlg))
+	{
+		SetForegroundWindow(ghWndBindDlg);
+		return;
+	}
+
+	static BOOL sRegistered = FALSE;
+	if (!sRegistered)
+	{
+		WNDCLASSEX wc = { sizeof(wc) };
+		wc.lpfnWndProc = BindKeyDlgProc;
+		wc.hInstance = ghInstance;
+		wc.hIcon = LoadIcon(ghInstance, TEXT("MAINICON"));
+		wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+		wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+		wc.lpszClassName = BIND_DLG_CLASS;
+		RegisterClassEx(&wc);
+		sRegistered = TRUE;
+	}
+
+	int dlgW = 420;
+	int dlgH = 190;
+	int posX = (GetSystemMetrics(SM_CXSCREEN) - dlgW) / 2;
+	int posY = (GetSystemMetrics(SM_CYSCREEN) - dlgH) / 2;
+
+	HWND hDlg = CreateWindowEx(
+		WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
+		BIND_DLG_CLASS,
+		TEXT("绑定自定义按键"),
+		WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+		posX, posY, dlgW, dlgH,
+		hwndParent, NULL, ghInstance, NULL);
+	if (!hDlg) return;
+
+	ghWndBindDlg = hDlg;
+	gPendingBinding = gKeyBinding;
+
+	TCHAR currentText[192] = TEXT("");
+	TCHAR statusText[256] = TEXT("");
+	FormatKeyBinding(&gKeyBinding, currentText, sizeof(currentText) / sizeof(currentText[0]));
+	_sntprintf(statusText, sizeof(statusText) / sizeof(statusText[0]),
+		TEXT("请按下任意键（键盘 / 鼠标侧键 / 宏键 / 厂商键）…\r\n当前：%s"), currentText);
+
+	ghBindStatus = CreateWindowEx(0, TEXT("STATIC"), statusText,
+		WS_CHILD | WS_VISIBLE | SS_LEFT,
+		18, 18, dlgW - 44, 68,
+		hDlg, (HMENU)IDC_BIND_STATUS, ghInstance, NULL);
+
+	HWND hBtnSave = CreateWindowEx(0, TEXT("BUTTON"), TEXT("保存"),
+		WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+		dlgW - 300, 108, 80, 30,
+		hDlg, (HMENU)IDC_BIND_SAVE, ghInstance, NULL);
+	HWND hBtnClear = CreateWindowEx(0, TEXT("BUTTON"), TEXT("清除绑定"),
+		WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+		dlgW - 210, 108, 92, 30,
+		hDlg, (HMENU)IDC_BIND_CLEAR, ghInstance, NULL);
+	HWND hBtnCancel = CreateWindowEx(0, TEXT("BUTTON"), TEXT("取消"),
+		WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+		dlgW - 108, 108, 80, 30,
+		hDlg, (HMENU)IDC_BIND_CANCEL, ghInstance, NULL);
+
+	if (hDlgFont)
+	{
+		SendMessage(ghBindStatus, WM_SETFONT, (WPARAM)hDlgFont, TRUE);
+		SendMessage(hBtnSave, WM_SETFONT, (WPARAM)hDlgFont, TRUE);
+		SendMessage(hBtnClear, WM_SETFONT, (WPARAM)hDlgFont, TRUE);
+		SendMessage(hBtnCancel, WM_SETFONT, (WPARAM)hDlgFont, TRUE);
+	}
+
+	gbRecordingKey = TRUE;
+	RegisterRecordingRawInput(ghWndMain);
+	SetForegroundWindow(hDlg);
+}
+
 void ShowContextMenu(HWND hwnd, POINT pt)
 {
 	UINT autoStartFlags;
@@ -430,6 +987,7 @@ void ShowContextMenu(HWND hwnd, POINT pt)
 
 	HMENU hMenu = CreatePopupMenu();
 	AppendMenu(hMenu, MF_STRING, IDM_TOGGLE, TEXT("切换深色/浅色模式(&T)\tWin+Shift+D"));
+	AppendMenu(hMenu, MF_STRING, IDM_BINDKEY, TEXT("绑定自定义按键(&K)..."));
 	AppendMenu(hMenu, MF_SEPARATOR, 0, TEXT("Separator"));
 	AppendMenu(hMenu, MF_STRING | autoStartFlags, IDM_AUTOSTART, TEXT("开机自启(&S)"));
 	AppendMenu(hMenu, MF_STRING, IDM_DEBUG, TEXT("保存调试信息(&D)..."));
@@ -861,6 +1419,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 	}
 	break;
 
+	case WM_INPUT:
+		HandleRawInput(hwnd, lParam);
+		return 0;
+
 	case WM_HOTKEY:
 	{
 		if (wParam == HOT_KEY_ID)
@@ -888,6 +1450,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 					// OpenWindow(mouse.x, mouse.y);
 					ToggleDarkLight(TRUE);
 				}
+				break;
+			case IDM_BINDKEY:
+				ShowBindKeyDialog(hwnd);
 				break;
 			case IDM_AUTOSTART:
 				if (AutoStart(false, false))
@@ -1274,6 +1839,13 @@ int run(int argc, TCHAR *argv[], HINSTANCE hInstance, BOOL hasConsole)
 		_ftprintf(stderr, TEXT("ERROR: Problem with RegisterHotKey(): 0x%08x\n"), GetLastError());
 	}
 
+	// 加载并按需注册自定义按键的 Raw Input 监听
+	if (!gbImmediatelyExit)
+	{
+		LoadKeyBinding();
+		RegisterActiveRawInput(ghWndMain);
+	}
+
 	MSG msg;
 	while (GetMessage(&msg, NULL, 0, 0) > 0)
 	{
@@ -1281,6 +1853,7 @@ int run(int argc, TCHAR *argv[], HINSTANCE hInstance, BOOL hasConsole)
 		DispatchMessage(&msg);
 	}
 
+	UnregisterAllRawInput();
 	UnregisterHotKey(hWnd, HOT_KEY_ID);
 
 	CoUninitialize();
