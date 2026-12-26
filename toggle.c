@@ -1148,42 +1148,86 @@ void StartExit(void)
 	PostMessage(ghWndMain, WM_CLOSE, 0, 0);
 }
 
+typedef struct {
+	HWND hSelf;
+	HWND hFound;
+} FindOldInstanceCtx;
+
+static BOOL CALLBACK FindOldInstanceProc(HWND hWnd, LPARAM lParam)
+{
+	FindOldInstanceCtx *ctx = (FindOldInstanceCtx *)lParam;
+	if (!hWnd || hWnd == ctx->hSelf) return TRUE;
+
+	TCHAR szClass[128] = TEXT("");
+	if (GetClassName(hWnd, szClass, (int)(sizeof(szClass) / sizeof(szClass[0]))) > 0)
+	{
+		if (_tcscmp(szClass, TITLE) == 0 || _tcscmp(szClass, TEXT("Toggle Dark/Light Mode")) == 0)
+		{
+			ctx->hFound = hWnd;
+			return FALSE;
+		}
+	}
+	return TRUE;
+}
+
+static BOOL ReplaceExistingInstance(HWND hSelf)
+{
+	FindOldInstanceCtx ctx = { hSelf, NULL };
+	EnumWindows(FindOldInstanceProc, (LPARAM)&ctx);
+	if (!ctx.hFound) return FALSE;
+
+	DWORD dwPid = 0;
+	GetWindowThreadProcessId(ctx.hFound, &dwPid);
+	if (dwPid == 0 || dwPid == GetCurrentProcessId()) return FALSE;
+
+	_tprintf(TEXT("INSTANCE: 发现旧实例 (PID=%lu)，正在请求其优雅退出...\n"), (unsigned long)dwPid);
+
+	HANDLE hProc = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, dwPid);
+	// 旧版与新版均在 WM_ENDSESSION 中调用 StartExit()，可自动清理托盘图标并退出
+	PostMessage(ctx.hFound, WM_ENDSESSION, TRUE, 0);
+
+	if (hProc)
+	{
+		DWORD waitRes = WaitForSingleObject(hProc, 1500);
+		if (waitRes == WAIT_TIMEOUT)
+		{
+			_tprintf(TEXT("INSTANCE: 旧实例未及时响应，正在强制结束 (PID=%lu)...\n"), (unsigned long)dwPid);
+			TerminateProcess(hProc, 0);
+			WaitForSingleObject(hProc, 1000);
+		}
+		CloseHandle(hProc);
+	}
+	else
+	{
+		Sleep(300);
+	}
+
+	return TRUE;
+}
+
 void Startup(HWND hWnd)
 {
 	_tprintf(TEXT("Startup...\n"));
 
 	ghWndMain = hWnd;
 
-	BOOL duplicateInstance = FALSE;
-	int response = 0;
-	if (!gbAllowDuplicate)
+	if (!gbAllowDuplicate && !gbImmediatelyExit)
 	{
-		do
+		if (HasExistingInstance())
 		{
-			if (gbImmediatelyExit) break;	// Allow duplicates if immediately exiting
-			duplicateInstance = HasExistingInstance();
-			if (!duplicateInstance) break;
-			response = MessageBox(NULL, TEXT("深色/浅色模式切换已在系统托盘中运行。\r\n是否继续启动新实例？"), TITLE, MB_ICONWARNING | MB_CANCELTRYCONTINUE | MB_DEFBUTTON1);
-			if (response == IDCANCEL)
+			ReplaceExistingInstance(hWnd);
+			// 等待旧实例释放命名事件后重新获取单实例锁
+			for (int attempt = 0; attempt < 5; attempt++)
 			{
-				gbNotify = FALSE;
-				gbImmediatelyExit = TRUE;
+				if (!HasExistingInstance()) break;
+				Sleep(100);
 			}
-
-			if (response == IDCONTINUE)
-			{
-				gbAllowDuplicate = TRUE;
-				break;
-			}
-		} while (response == IDTRYAGAIN || response == IDCONTINUE);
+		}
 	}
 
-	if (response != IDCANCEL)
+	if (!gbImmediatelyExit)
 	{
-		if (!gbImmediatelyExit)
-		{
-			AddNotificationIcon(ghWndMain);
-		}
+		AddNotificationIcon(ghWndMain);
 	}
 
 	if (gbImmediatelyExit) StartExit();
