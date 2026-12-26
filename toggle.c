@@ -122,6 +122,8 @@ HWND ghWndBindDlg = NULL;
 HWND ghBindStatus = NULL;
 RAWINPUTDEVICE gRegisteredRids[MAX_REGISTERED_RIDS];
 UINT gRegisteredRidCount = 0;
+extern HFONT hDlgFont;
+void ToggleDarkLight(BOOL notify);
 
 NOTIFYICONDATA nid = {0};
 
