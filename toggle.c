@@ -1298,6 +1298,8 @@ void Startup(HWND hWnd)
 	if (gbImmediatelyExit) StartExit();
 }
 
+static void StopBroadcastThread(void);
+
 void Shutdown(void)
 {
 	_tprintf(TEXT("Shutdown()...\n"));
