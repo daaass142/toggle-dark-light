@@ -1,0 +1,27 @@
+name: Build Windows executable
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build toggle.exe with MSVC
+        shell: cmd
+        run: build.cmd /NONINTERACTIVE
+
+      - name: Upload toggle.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: toggle-exe
+          path: toggle.exe
+          if-no-files-found: error
