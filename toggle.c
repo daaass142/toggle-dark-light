@@ -44,7 +44,7 @@
 // Defines
 #define COPYRIGHT_NAME "Daniel Jackson"
 #define COPYRIGHT_YEAR "2021-2024"
-#define TITLE TEXT("Toggle Dark/Light Mode")
+#define TITLE TEXT("深色/浅色模式切换")
 #define TITLE_SAFE TEXT("Toggle Dark-Light Mode")
 #define USER_AGENT_BASE TEXT("toggle-dark-light")
 #define UPDATE_URL TEXT("https://api.github.com/repos/danielgjackson/toggle-dark-light/releases?per_page=1")
@@ -281,11 +281,11 @@ void QueryUpdate()
 
 	if (updatedVersion != NULL && updatedVersion[0] == '\0')
 	{
-		MessageBox(NULL, TEXT("You are using the latest version."), TEXT("Updates"), MB_OK | MB_ICONINFORMATION);
+		MessageBox(NULL, TEXT("您使用的已是最新版本。"), TEXT("检查更新"), MB_OK | MB_ICONINFORMATION);
 	}
 	else if (updatedVersion == NULL)
 	{
-		int result = MessageBox(NULL, TEXT("Unable to check for updates - visit the releases page?"), TEXT("Updates"), MB_OKCANCEL | MB_ICONERROR);
+		int result = MessageBox(NULL, TEXT("无法检查更新，是否访问发布页面？"), TEXT("检查更新"), MB_OKCANCEL | MB_ICONERROR);
 		if (result == IDOK)
 		{
 			ShellExecute(ghWndMain, TEXT("open"), RELEASES_URL, NULL, NULL, SW_SHOW);
@@ -294,8 +294,8 @@ void QueryUpdate()
 	else
 	{
 		TCHAR szMessage[256] = TEXT("");
-		_sntprintf(szMessage, sizeof(szMessage) / sizeof(szMessage[0]), TEXT("You are on version %S, but a different version is available online: %S\nVisit the releases page?"), currentVersion, updatedVersion);
-		int result = MessageBox(NULL, szMessage, TEXT("Updates"), MB_OKCANCEL | MB_ICONINFORMATION);
+		_sntprintf(szMessage, sizeof(szMessage) / sizeof(szMessage[0]), TEXT("当前版本为 %S，发现新版本：%S\n是否访问发布页面？"), currentVersion, updatedVersion);
+		int result = MessageBox(NULL, szMessage, TEXT("检查更新"), MB_OKCANCEL | MB_ICONINFORMATION);
 		if (result == IDOK)
 		{
 			ShellExecute(ghWndMain, TEXT("open"), RELEASES_URL, NULL, NULL, SW_SHOW);
@@ -329,7 +329,7 @@ BOOL AddNotificationIcon(HWND hwnd)
 	{
 		nid.uFlags |= NIF_INFO | NIF_REALTIME;
 		_tcscpy(nid.szInfoTitle, TITLE);
-		_tcscpy(nid.szInfo, TEXT("Running in notification area."));
+		_tcscpy(nid.szInfo, TEXT("已在系统托盘中运行。"));
 		nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
 		nid.hBalloonIcon = LoadIcon(ghInstance, TEXT("MAINICON"));
 		nid.dwInfoFlags |= NIIF_LARGE_ICON | NIIF_USER;
@@ -429,13 +429,13 @@ void ShowContextMenu(HWND hwnd, POINT pt)
 	}
 
 	HMENU hMenu = CreatePopupMenu();
-	AppendMenu(hMenu, MF_STRING, IDM_TOGGLE, TEXT("&Toggle Dark/Light Mode\tWin+Shift+D"));
+	AppendMenu(hMenu, MF_STRING, IDM_TOGGLE, TEXT("切换深色/浅色模式(&T)\tWin+Shift+D"));
 	AppendMenu(hMenu, MF_SEPARATOR, 0, TEXT("Separator"));
-	AppendMenu(hMenu, MF_STRING | autoStartFlags, IDM_AUTOSTART, TEXT("Auto-&Start"));
-	AppendMenu(hMenu, MF_STRING, IDM_DEBUG, TEXT("Save &Debug Info..."));
-	AppendMenu(hMenu, MF_STRING, IDM_ABOUT, TEXT("&About"));
+	AppendMenu(hMenu, MF_STRING | autoStartFlags, IDM_AUTOSTART, TEXT("开机自启(&S)"));
+	AppendMenu(hMenu, MF_STRING, IDM_DEBUG, TEXT("保存调试信息(&D)..."));
+	AppendMenu(hMenu, MF_STRING, IDM_ABOUT, TEXT("关于(&A)"));
 	AppendMenu(hMenu, MF_SEPARATOR, 0, TEXT("Separator"));
-	AppendMenu(hMenu, MF_STRING, IDM_EXIT, TEXT("E&xit"));
+	AppendMenu(hMenu, MF_STRING, IDM_EXIT, TEXT("退出(&X)"));
 	SetMenuDefaultItem(hMenu, IDM_TOGGLE, FALSE);
 	SetForegroundWindow(hwnd);
 	UINT uFlags = TPM_RIGHTBUTTON;
@@ -562,7 +562,7 @@ void Startup(HWND hWnd)
 			if (gbImmediatelyExit) break;	// Allow duplicates if immediately exiting
 			duplicateInstance = HasExistingInstance();
 			if (!duplicateInstance) break;
-			response = MessageBox(NULL, TEXT("Toggle Dark/Light Mode is already running in the notification area.\r\nContinue with a new instance?"), TITLE, MB_ICONWARNING | MB_CANCELTRYCONTINUE | MB_DEFBUTTON1);
+			response = MessageBox(NULL, TEXT("深色/浅色模式切换已在系统托盘中运行。\r\n是否继续启动新实例？"), TITLE, MB_ICONWARNING | MB_CANCELTRYCONTINUE | MB_DEFBUTTON1);
 			if (response == IDCANCEL)
 			{
 				gbNotify = FALSE;
@@ -796,13 +796,13 @@ void ToggleDarkLight(BOOL notify)
 	if (isLight == 0)		// dark
 	{
 		_tprintf(TEXT("...isLight=FALSE, setting: light\n"));
-		if (notify) Notify(TEXT("Toggle to light mode."));
+		if (notify) Notify(TEXT("已切换到浅色模式。"));
 		SetLightDark(1);
 	}
 	else if (isLight == 1)	// light
 	{
 		_tprintf(TEXT("...isLight=TRUE, setting: dark\n"));
-		if (notify) Notify(TEXT("Toggle to dark mode."));
+		if (notify) Notify(TEXT("已切换到深色模式。"));
 		SetLightDark(0);
 	}
 	else
@@ -913,7 +913,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 					OPENFILENAME openFilename = {0};
 					openFilename.lStructSize = sizeof(openFilename);
 					openFilename.hwndOwner = hwnd;
-					openFilename.lpstrFilter = TEXT("Text Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0");
+					openFilename.lpstrFilter = TEXT("文本文件 (*.txt)\0*.txt\0所有文件 (*.*)\0*.*\0");
 					openFilename.lpstrFile = szFileName;
 					openFilename.nMaxFile = sizeof(szFileName) / sizeof(*szFileName);
 					openFilename.Flags = OFN_SHOWHELP | OFN_OVERWRITEPROMPT;
@@ -939,15 +939,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 				break;
 			case IDM_ABOUT:
 				{
-					TCHAR *szTitle = TEXT("About " TITLE);
+					TCHAR *szTitle = TEXT("关于 " TITLE);
 					TCHAR szHeader[128] = TEXT("");
 					_sntprintf(szHeader, sizeof(szHeader) / sizeof(szHeader[0]), TEXT("%s V%d.%d.%d"), TITLE, gVersion[0], gVersion[1], gVersion[2]);
-					TCHAR *szContent = TEXT("Toggle dark/light mode.\nKeyboard shortcut: Win+Shift+D");
+					TCHAR *szContent = TEXT("切换深色/浅色模式。\n快捷键：Win+Shift+D");
 					//TCHAR *szExtraInfo = TEXT("...");
-					TCHAR *szFooter = TEXT("Open source under <a href=\"https://github.com/danielgjackson/toggle-dark-light/blob/master/LICENSE.txt\">MIT License</a>, \u00A9" COPYRIGHT_YEAR " " COPYRIGHT_NAME ".");
+					TCHAR *szFooter = TEXT("基于 <a href=\"https://github.com/danielgjackson/toggle-dark-light/blob/master/LICENSE.txt\">MIT 许可证</a>开源，\u00A9" COPYRIGHT_YEAR " " COPYRIGHT_NAME "。");
 					TASKDIALOG_BUTTON aCustomButtons[] = {
-						{ 1001, L"Project page\ngithub.com/danielgjackson/toggle-dark-light" },
-						{ 1002, L"Check for updates" },
+						{ 1001, L"项目主页\ngithub.com/danielgjackson/toggle-dark-light" },
+						{ 1002, L"检查更新" },
 					};
 					TASKDIALOGCONFIG tdc = {0};
 					tdc.cbSize = sizeof(tdc);
@@ -1044,7 +1044,7 @@ void done(EXCEPTION_POINTERS *exceptionInfo)
 	if (exceptionInfo)
 	{
 		TCHAR msg[512] = TEXT("");
-		_sntprintf(msg, sizeof(msg) / sizeof(msg[0]), TEXT("ERROR: An unhandled error has occurred."));
+		_sntprintf(msg, sizeof(msg) / sizeof(msg[0]), TEXT("错误：发生未处理的异常。"));
 		// [/CONSOLE:<ATTACH|CREATE|ATTACH-CREATE>]*  (* only as first parameter)
 		if (gbHasConsole)
 		{
@@ -1193,7 +1193,7 @@ int run(int argc, TCHAR *argv[], HINSTANCE hInstance, BOOL hasConsole)
 	if (bShowHelp) 
 	{
 		TCHAR msg[512] = TEXT("");
-		_sntprintf(msg, sizeof(msg) / sizeof(msg[0]), TEXT("%s V%d.%d.%d " COPYRIGHT_NAME ", " COPYRIGHT_YEAR ".\n\nParameters: [/LIGHT|/DARK|/TOGGLE] [/EXIT]\n\n"), TITLE, gVersion[0], gVersion[1], gVersion[2]);
+		_sntprintf(msg, sizeof(msg) / sizeof(msg[0]), TEXT("%s V%d.%d.%d " COPYRIGHT_NAME ", " COPYRIGHT_YEAR "。\n\n参数：[/LIGHT|/DARK|/TOGGLE] [/EXIT]\n\n"), TITLE, gVersion[0], gVersion[1], gVersion[2]);
 		// [/CONSOLE:<ATTACH|CREATE|ATTACH-CREATE>]*  (* only as first parameter)
 		if (gbHasConsole)
 		{
