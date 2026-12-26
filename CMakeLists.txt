@@ -19,7 +19,7 @@ project(toggle)
 
 add_executable(toggle WIN32 toggle.c)
 add_definitions(-DUNICODE -D_UNICODE)
-target_link_libraries(toggle user32 gdi32 comctl32 shell32 advapi32 ole32 oleaut32 uuid wbemuuid dxva2 version)
+target_link_libraries(toggle user32 gdi32 comctl32 shell32 advapi32 ole32 uuid version wininet)
 IF(MINGW)
 	target_link_libraries(toggle "-municode")
 ENDIF()

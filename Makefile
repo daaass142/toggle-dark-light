@@ -7,7 +7,7 @@
 BIN_NAME = toggle.exe
 CC = x86_64-w64-mingw32-gcc
 CFLAGS = -m64 -O3 -Wall -municode -DUNICODE -D_UNICODE
-LIBS = -luser32 -lgdi32 -lcomctl32 -lshell32 -ladvapi32 -lole32 -loleaut32 -luuid -lwbemuuid -ldxva2 -lversion
+LIBS = -luser32 -lgdi32 -lcomctl32 -lshell32 -ladvapi32 -lole32 -luuid -lversion -lwininet
 
 RES = $(wildcard *.rc)
 SRC = $(wildcard *.c)
