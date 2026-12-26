@@ -1301,6 +1301,7 @@ void Startup(HWND hWnd)
 void Shutdown(void)
 {
 	_tprintf(TEXT("Shutdown()...\n"));
+	StopBroadcastThread();
 	DeleteNotificationIcon();
 	_tprintf(TEXT("...END: Shutdown()\n"));
 }
@@ -1364,8 +1365,7 @@ BOOL CALLBACK SendEnumWindowsProc(HWND hWnd, LPARAM lParam)
 		if (!match) return TRUE;
 	}
 
-	SendMessage(hWnd, msgData->msg, msgData->wParam, msgData->lParam);
-	//PostMessage(hWnd, msgData->msg, msgData->wParam, msgData->lParam);
+	SendMessageTimeout(hWnd, msgData->msg, msgData->wParam, msgData->lParam, SMTO_ABORTIFHUNG, 500, NULL);
 	msgData->count++;
 	return TRUE;
 }
@@ -1383,6 +1383,88 @@ UINT SendToTaskbar(UINT msg, WPARAM wParam, LPARAM lParam)
 	BOOL result = EnumWindows(SendEnumWindowsProc, (LPARAM)&msgData);
 	if (!result) return 0;
 	return (UINT)msgData.count;
+}
+
+// 异步主题广播线程：主线程只写注册表并唤醒事件，彻底消除连点卡顿与吞次数
+static HANDLE ghBroadcastEvent = NULL;
+static HANDLE ghBroadcastThread = NULL;
+static volatile LONG gBroadcastSeq = 0;
+static volatile LONG gBroadcastStop = 0;
+
+static void BroadcastThemeChangeSync(void)
+{
+	// 直接通知主任务栏与副屏任务栏（带超时保护，不卡死）
+	UINT countSC = SendToTaskbar(WM_SETTINGCHANGE, 0, (LPARAM)TEXT("ImmersiveColorSet"));
+	_tprintf(TEXT("SendToTaskbar(WM_SETTINGCHANGE): %d\n"), countSC);
+
+	// 第一次广播：通知资源管理器等应用
+	SendMessageTimeout(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)TEXT("ImmersiveColorSet"), SMTO_ABORTIFHUNG, 1000, NULL);
+
+	// 第二次广播：确保任务管理器等窗口也同步刷新
+	SendMessageTimeout(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)TEXT("ImmersiveColorSet"), SMTO_ABORTIFHUNG, 1000, NULL);
+}
+
+static DWORD WINAPI BroadcastThreadProc(LPVOID lpParam)
+{
+	(void)lpParam;
+	LONG lastHandledSeq = 0;
+
+	while (InterlockedCompareExchange(&gBroadcastStop, 0, 0) == 0)
+	{
+		WaitForSingleObject(ghBroadcastEvent, INFINITE);
+		if (InterlockedCompareExchange(&gBroadcastStop, 0, 0) != 0) break;
+
+		for (;;)
+		{
+			LONG targetSeq = InterlockedCompareExchange(&gBroadcastSeq, 0, 0);
+			if (targetSeq == lastHandledSeq) break;
+			if (InterlockedCompareExchange(&gBroadcastStop, 0, 0) != 0) break;
+
+			lastHandledSeq = targetSeq;
+			BroadcastThemeChangeSync();
+		}
+	}
+	return 0;
+}
+
+static void StopBroadcastThread(void)
+{
+	if (!ghBroadcastThread) return;
+	InterlockedExchange(&gBroadcastStop, 1);
+	if (ghBroadcastEvent) SetEvent(ghBroadcastEvent);
+	WaitForSingleObject(ghBroadcastThread, 2000);
+	CloseHandle(ghBroadcastThread);
+	ghBroadcastThread = NULL;
+	if (ghBroadcastEvent)
+	{
+		CloseHandle(ghBroadcastEvent);
+		ghBroadcastEvent = NULL;
+	}
+}
+
+static void TriggerAsyncThemeBroadcast(void)
+{
+	if (!ghBroadcastEvent)
+	{
+		InterlockedExchange(&gBroadcastStop, 0);
+		ghBroadcastEvent = CreateEvent(NULL, FALSE, FALSE, NULL);
+		if (!ghBroadcastEvent)
+		{
+			BroadcastThemeChangeSync();
+			return;
+		}
+		ghBroadcastThread = CreateThread(NULL, 0, BroadcastThreadProc, NULL, 0, NULL);
+		if (!ghBroadcastThread)
+		{
+			CloseHandle(ghBroadcastEvent);
+			ghBroadcastEvent = NULL;
+			BroadcastThemeChangeSync();
+			return;
+		}
+	}
+
+	InterlockedIncrement(&gBroadcastSeq);
+	SetEvent(ghBroadcastEvent);
 }
 
 BOOL SetLightDark(DWORD light)
@@ -1432,29 +1514,14 @@ BOOL SetLightDark(DWORD light)
 
 	RegCloseKey(hKey);
 
-	// Delay -- this may to help update taskbars on other displays?
-	//Sleep(500);
-	
-	// Send WM_SETTINGCHANGE message directly to primary and secondary taskbars
-	UINT countSC = SendToTaskbar(WM_SETTINGCHANGE, 0, (LPARAM)TEXT("ImmersiveColorSet"));
-	_tprintf(TEXT("SendToTaskbar(WM_SETTINGCHANGE): %d\n"), countSC);
-
-	// Broadcast WM_SETTINGCHANGE using SendMessageTimeout with lParam set to "ImmersiveColorSet" -- required by some apps such as explorer.exe (File Explorer)
+	// 命令行立即退出模式需同步广播；常规驻留模式走异步后台线程，主线程零阻塞
+	if (gbImmediatelyExit)
 	{
-		HWND hWnd = HWND_BROADCAST;
-		UINT msg = WM_SETTINGCHANGE;
-		WPARAM wParam = 0;
-		LPARAM lParam = (LPARAM)TEXT("ImmersiveColorSet");
-		SendMessageTimeout(hWnd, msg, wParam, lParam, SMTO_ABORTIFHUNG, 5000, NULL);
+		BroadcastThemeChangeSync();
 	}
-
-	// Broadcast a second WM_SETTINGCHANGE using SendMessageTimeout with lParam set to "ImmersiveColorSet" -- this second broadcast fixes Task Manager
+	else
 	{
-		HWND hWnd = HWND_BROADCAST;
-		UINT msg = WM_SETTINGCHANGE;
-		WPARAM wParam = 0;
-		LPARAM lParam = (LPARAM)TEXT("ImmersiveColorSet");
-		SendMessageTimeout(hWnd, msg, wParam, lParam, SMTO_ABORTIFHUNG, 5000, NULL);
+		TriggerAsyncThemeBroadcast();
 	}
 
 	// // Broadcast WM_THEMECHANGED
