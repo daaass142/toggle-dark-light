@@ -15,9 +15,6 @@
 #include <time.h>
 #include <io.h>
 
-#include <rpc.h>
-#include <dbt.h>
-
 // commctrl v6 for LoadIconMetric()
 #include <commctrl.h>
 
@@ -2815,8 +2812,6 @@ int run(int argc, TCHAR *argv[], HINSTANCE hInstance, BOOL hasConsole)
 	signal(SIGABRT, SignalHandler);
 	SetUnhandledExceptionFilter(UnhandledException);
 	atexit(finish);
-
-	ghInstance = hInstance;
 
 	// Get module filename
 	TCHAR szModuleFileName[MAX_PATH] = {0};
