@@ -22,21 +22,21 @@ FILETYPE                VFT_APP
 BEGIN
 	BLOCK "StringFileInfo"
 	BEGIN
-		BLOCK "040904E4"
+		BLOCK "080404B0"
         BEGIN
-		VALUE "Comments",         "Toggle between Windows dark mode and light mode."
+		VALUE "Comments",         "在 Windows 深色模式和浅色模式之间切换。"
 		VALUE "CompanyName",      "danielgjackson"
-		VALUE "FileDescription",  "Toggle Dark-Light Mode"
+		VALUE "FileDescription",  "深色/浅色模式切换"
 		VALUE "FileVersion",      VER_STRING
 		VALUE "InternalName",     "toggle"
 		VALUE "LegalCopyright",   "(C)2021-2024 Daniel Jackson (MIT License)"
 		VALUE "OriginalFilename", "toggle.exe"
-		VALUE "ProductName",      "Toggle Dark-Light Mode"
+		VALUE "ProductName",      "深色/浅色模式切换"
 		VALUE "ProductVersion",	  VER_STRING
         END
 	END
 	BLOCK "VarFileInfo"
 	BEGIN
-		VALUE "Translation", 0x0809,1200
+		VALUE "Translation", 0x0804,1200
 	END
 END
