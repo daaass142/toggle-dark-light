@@ -637,6 +637,17 @@ static void RegisterActiveRawInput(HWND hwnd)
 	}
 }
 
+static void FormatHexBytes(const BYTE *data, UINT len, TCHAR *buf, size_t bufLen)
+{
+	if (!buf || bufLen == 0) return;
+	buf[0] = TEXT('\0');
+	size_t pos = 0;
+	for (UINT i = 0; i < len && pos + 4 < bufLen; i++)
+	{
+		pos += (size_t)_sntprintf(buf + pos, bufLen - pos, i == 0 ? TEXT("%02X") : TEXT(" %02X"), data[i]);
+	}
+}
+
 // 录制时临时注册全量输入设备（键盘、鼠标、多媒体键及当前所有 HID 设备）
 static void RegisterRecordingRawInput(HWND hwnd)
 {
@@ -665,6 +676,12 @@ static void RegisterRecordingRawInput(HWND hwnd)
 					info.cbSize = sizeof(info);
 					if (GetRawInputDeviceInfo(pDevices[i].hDevice, RIDI_DEVICEINFO, &info, &infoSize) != (UINT)-1)
 					{
+						if (gbHasConsole)
+						{
+							_tprintf(TEXT("RAWINPUT 枚举 HID: UP=0x%02X U=0x%02X VID=%04X PID=%04X\n"),
+								(unsigned int)info.hid.usUsagePage, (unsigned int)info.hid.usUsage,
+								(unsigned int)info.hid.dwVendorId, (unsigned int)info.hid.dwProductId);
+						}
 						if (info.hid.usUsagePage != 0)
 						{
 							AddUniqueRid(list, &count, info.hid.usUsagePage, info.hid.usUsage, hwnd);
@@ -680,6 +697,14 @@ static void RegisterRecordingRawInput(HWND hwnd)
 	{
 		memcpy(gRegisteredRids, list, count * sizeof(RAWINPUTDEVICE));
 		gRegisteredRidCount = count;
+		if (gbHasConsole)
+		{
+			_tprintf(TEXT("RAWINPUT 录制模式已注册 %u 个设备类别。\n"), count);
+		}
+	}
+	else if (count > 0)
+	{
+		_ftprintf(stderr, TEXT("ERROR: 录制模式 RegisterRawInputDevices() 失败: 0x%08x\n"), GetLastError());
 	}
 }
 
@@ -724,6 +749,11 @@ static void HandleRawInput(HWND hwnd, LPARAM lParam)
 		if (raw->header.dwType == RIM_TYPEKEYBOARD)
 		{
 			const RAWKEYBOARD *kb = &raw->data.keyboard;
+			if (gbHasConsole)
+			{
+				_tprintf(TEXT("RAWINPUT 键盘: VK=0x%02X SC=0x%02X Flags=0x%02X Msg=0x%04X\n"),
+					(unsigned int)kb->VKey, (unsigned int)kb->MakeCode, (unsigned int)kb->Flags, (unsigned int)kb->Message);
+			}
 			if (!(kb->Flags & RI_KEY_BREAK) && kb->VKey != VK_ESCAPE)
 			{
 				captured.type = BIND_KEYBOARD;
@@ -736,6 +766,10 @@ static void HandleRawInput(HWND hwnd, LPARAM lParam)
 		else if (raw->header.dwType == RIM_TYPEMOUSE)
 		{
 			USHORT btnFlags = raw->data.mouse.usButtonFlags;
+			if (gbHasConsole && btnFlags != 0)
+			{
+				_tprintf(TEXT("RAWINPUT 鼠标: usButtonFlags=0x%04X\n"), (unsigned int)btnFlags);
+			}
 			USHORT downMask = btnFlags & (
 				RI_MOUSE_RIGHT_BUTTON_DOWN |
 				RI_MOUSE_MIDDLE_BUTTON_DOWN |
@@ -754,22 +788,29 @@ static void HandleRawInput(HWND hwnd, LPARAM lParam)
 			if (hid->dwCount > 0 && hid->dwSizeHid > 0)
 			{
 				UINT copyLen = hid->dwSizeHid < MAX_HID_DATA_BYTES ? hid->dwSizeHid : MAX_HID_DATA_BYTES;
-				if (!IsAllZeroBytes(hid->bRawData, copyLen))
+				RID_DEVICE_INFO info;
+				UINT infoSize = sizeof(info);
+				info.cbSize = sizeof(info);
+				BOOL hasInfo = (GetRawInputDeviceInfo(raw->header.hDevice, RIDI_DEVICEINFO, &info, &infoSize) != (UINT)-1);
+				if (gbHasConsole && hasInfo)
 				{
-					RID_DEVICE_INFO info;
-					UINT infoSize = sizeof(info);
-					info.cbSize = sizeof(info);
-					if (GetRawInputDeviceInfo(raw->header.hDevice, RIDI_DEVICEINFO, &info, &infoSize) != (UINT)-1)
-					{
-						captured.type = BIND_HID;
-						captured.usagePage = info.hid.usUsagePage;
-						captured.usage = info.hid.usUsage;
-						captured.vendorId = info.hid.dwVendorId;
-						captured.productId = info.hid.dwProductId;
-						captured.dataLen = copyLen;
-						memcpy(captured.data, hid->bRawData, copyLen);
-						gotValid = TRUE;
-					}
+					TCHAR hexBuf[MAX_HID_DATA_BYTES * 3 + 4];
+					FormatHexBytes(hid->bRawData, copyLen, hexBuf, sizeof(hexBuf) / sizeof(hexBuf[0]));
+					_tprintf(TEXT("RAWINPUT HID: UP=0x%02X U=0x%02X VID=%04X PID=%04X Size=%u Data=[%s]\n"),
+						(unsigned int)info.hid.usUsagePage, (unsigned int)info.hid.usUsage,
+						(unsigned int)info.hid.dwVendorId, (unsigned int)info.hid.dwProductId,
+						(unsigned int)hid->dwSizeHid, hexBuf);
+				}
+				if (hasInfo && !IsAllZeroBytes(hid->bRawData, copyLen))
+				{
+					captured.type = BIND_HID;
+					captured.usagePage = info.hid.usUsagePage;
+					captured.usage = info.hid.usUsage;
+					captured.vendorId = info.hid.dwVendorId;
+					captured.productId = info.hid.dwProductId;
+					captured.dataLen = copyLen;
+					memcpy(captured.data, hid->bRawData, copyLen);
+					gotValid = TRUE;
 				}
 			}
 		}
@@ -1372,7 +1413,76 @@ void ToggleDarkLight(BOOL notify)
 
 void DumpDebug(FILE *file)
 {
-	 _ftprintf(file, TEXT("IsLight=%d\n"), IsLight());
+	TCHAR bindText[256] = TEXT("");
+	FormatKeyBinding(&gKeyBinding, bindText, sizeof(bindText) / sizeof(bindText[0]));
+
+	_ftprintf(file, TEXT("Version=%d.%d.%d.%d\n"), gVersion[0], gVersion[1], gVersion[2], gVersion[3]);
+	_ftprintf(file, TEXT("IsLight=%d\n"), IsLight());
+	_ftprintf(file, TEXT("Portable=%d\n"), gbPortable ? 1 : 0);
+	_ftprintf(file, TEXT("AutoStart=%d\n"), gbPortable ? 0 : (AutoStart(false, false) ? 1 : 0));
+	_ftprintf(file, TEXT("HasConsole=%d\n"), gbHasConsole ? 1 : 0);
+	_ftprintf(file, TEXT("CustomKeyBinding=%s\n"), bindText);
+	_ftprintf(file, TEXT("CustomKeyType=%u\n"), (unsigned int)gKeyBinding.type);
+	if (gKeyBinding.type == BIND_KEYBOARD)
+	{
+		_ftprintf(file, TEXT("CustomKeyVK=0x%02X\n"), (unsigned int)gKeyBinding.vk);
+		_ftprintf(file, TEXT("CustomKeyMakeCode=0x%02X\n"), (unsigned int)gKeyBinding.makeCode);
+		_ftprintf(file, TEXT("CustomKeyFlags=0x%02X\n"), (unsigned int)gKeyBinding.keyFlags);
+	}
+	else if (gKeyBinding.type == BIND_MOUSE)
+	{
+		_ftprintf(file, TEXT("CustomMouseButtonFlags=0x%04X\n"), (unsigned int)gKeyBinding.mouseButtonFlags);
+	}
+	else if (gKeyBinding.type == BIND_HID)
+	{
+		TCHAR hexBuf[MAX_HID_DATA_BYTES * 3 + 4];
+		FormatHexBytes(gKeyBinding.data, gKeyBinding.dataLen, hexBuf, sizeof(hexBuf) / sizeof(hexBuf[0]));
+		_ftprintf(file, TEXT("CustomHidUsagePage=0x%02X\n"), (unsigned int)gKeyBinding.usagePage);
+		_ftprintf(file, TEXT("CustomHidUsage=0x%02X\n"), (unsigned int)gKeyBinding.usage);
+		_ftprintf(file, TEXT("CustomHidVID=0x%04X\n"), (unsigned int)gKeyBinding.vendorId);
+		_ftprintf(file, TEXT("CustomHidPID=0x%04X\n"), (unsigned int)gKeyBinding.productId);
+		_ftprintf(file, TEXT("CustomHidData=[%s]\n"), hexBuf);
+	}
+
+	_ftprintf(file, TEXT("RegisteredRawInputCount=%u\n"), gRegisteredRidCount);
+	for (UINT i = 0; i < gRegisteredRidCount; i++)
+	{
+		_ftprintf(file, TEXT("RegisteredRawInput[%u]=UP:0x%02X U:0x%02X Flags:0x%08X\n"),
+			i,
+			(unsigned int)gRegisteredRids[i].usUsagePage,
+			(unsigned int)gRegisteredRids[i].usUsage,
+			(unsigned int)gRegisteredRids[i].dwFlags);
+	}
+
+	UINT numDevices = 0;
+	if (GetRawInputDeviceList(NULL, &numDevices, sizeof(RAWINPUTDEVICELIST)) == 0 && numDevices > 0)
+	{
+		PRAWINPUTDEVICELIST pDevices = (PRAWINPUTDEVICELIST)malloc(numDevices * sizeof(RAWINPUTDEVICELIST));
+		if (pDevices)
+		{
+			if (GetRawInputDeviceList(pDevices, &numDevices, sizeof(RAWINPUTDEVICELIST)) != (UINT)-1)
+			{
+				_ftprintf(file, TEXT("SystemRawInputDeviceCount=%u\n"), numDevices);
+				for (UINT i = 0; i < numDevices; i++)
+				{
+					if (pDevices[i].dwType != RIM_TYPEHID) continue;
+					RID_DEVICE_INFO info;
+					UINT infoSize = sizeof(info);
+					info.cbSize = sizeof(info);
+					if (GetRawInputDeviceInfo(pDevices[i].hDevice, RIDI_DEVICEINFO, &info, &infoSize) != (UINT)-1)
+					{
+						_ftprintf(file, TEXT("SystemHID[%u]=UP:0x%02X U:0x%02X VID:0x%04X PID:0x%04X\n"),
+							i,
+							(unsigned int)info.hid.usUsagePage,
+							(unsigned int)info.hid.usUsage,
+							(unsigned int)info.hid.dwVendorId,
+							(unsigned int)info.hid.dwProductId);
+					}
+				}
+			}
+			free(pDevices);
+		}
+	}
 }
 
 // Open hyperlink from TaskDialog
