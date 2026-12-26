@@ -125,8 +125,51 @@ HWND ghWndBindDlg = NULL;
 HWND ghBindStatus = NULL;
 RAWINPUTDEVICE gRegisteredRids[MAX_REGISTERED_RIDS];
 UINT gRegisteredRidCount = 0;
+static HBRUSH ghDarkBgBrush = NULL;
+static BOOL gbSavedColorPrevalenceValid = FALSE;
+static DWORD gSavedColorPrevalence = 0;
 extern HFONT hDlgFont;
+int IsLight(void);
 void ToggleDarkLight(BOOL notify);
+
+// 动态启用原生 Win32 托盘右键菜单跟随系统深浅色（无需额外链接 uxtheme.lib）
+static void ApplyPreferredAppMode(void)
+{
+	typedef int (WINAPI *PFN_SetPreferredAppMode)(int appMode);
+	typedef void (WINAPI *PFN_FlushMenuThemes)(void);
+	HMODULE hUx = LoadLibrary(TEXT("uxtheme.dll"));
+	if (!hUx) return;
+	PFN_SetPreferredAppMode pSet = (PFN_SetPreferredAppMode)(void *)GetProcAddress(hUx, MAKEINTRESOURCEA(135));
+	PFN_FlushMenuThemes pFlush = (PFN_FlushMenuThemes)(void *)GetProcAddress(hUx, MAKEINTRESOURCEA(136));
+	if (pSet) pSet(1);	// AllowDark
+	if (pFlush) pFlush();
+}
+
+static void ApplyWindowDarkMode(HWND hwnd)
+{
+	typedef HRESULT (WINAPI *PFN_DwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
+	static PFN_DwmSetWindowAttribute sDwmSet = NULL;
+	static BOOL sLoaded = FALSE;
+	if (!sLoaded)
+	{
+		HMODULE hDwm = LoadLibrary(TEXT("dwmapi.dll"));
+		if (hDwm) sDwmSet = (PFN_DwmSetWindowAttribute)(void *)GetProcAddress(hDwm, "DwmSetWindowAttribute");
+		sLoaded = TRUE;
+	}
+	if (!sDwmSet || !hwnd) return;
+	BOOL isDark = (IsLight() == 0);
+	if (FAILED(sDwmSet(hwnd, 20, &isDark, sizeof(isDark))))
+	{
+		sDwmSet(hwnd, 19, &isDark, sizeof(isDark));
+	}
+	SetWindowPos(hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+static HBRUSH GetDarkBgBrush(void)
+{
+	if (!ghDarkBgBrush) ghDarkBgBrush = CreateSolidBrush(RGB(32, 32, 32));
+	return ghDarkBgBrush;
+}
 
 NOTIFYICONDATA nid = {0};
 
@@ -940,6 +983,42 @@ static LRESULT CALLBACK BindKeyDlgProc(HWND hwnd, UINT message, WPARAM wParam, L
 		}
 		break;
 
+	case WM_SETTINGCHANGE:
+		if (lParam != 0 && _tcscmp((const TCHAR *)lParam, TEXT("ImmersiveColorSet")) == 0)
+		{
+			ApplyWindowDarkMode(hwnd);
+			InvalidateRect(hwnd, NULL, TRUE);
+		}
+		return 0;
+
+	case WM_ERASEBKGND:
+		if (IsLight() == 0)
+		{
+			RECT rc;
+			GetClientRect(hwnd, &rc);
+			FillRect((HDC)wParam, &rc, GetDarkBgBrush());
+			return 1;
+		}
+		break;
+
+	case WM_CTLCOLORDLG:
+		if (IsLight() == 0)
+		{
+			return (INT_PTR)GetDarkBgBrush();
+		}
+		break;
+
+	case WM_CTLCOLORSTATIC:
+	case WM_CTLCOLORBTN:
+		if (IsLight() == 0)
+		{
+			HDC hdc = (HDC)wParam;
+			SetTextColor(hdc, RGB(240, 240, 240));
+			SetBkColor(hdc, RGB(32, 32, 32));
+			return (INT_PTR)GetDarkBgBrush();
+		}
+		break;
+
 	case WM_KEYDOWN:
 		if (wParam == VK_ESCAPE)
 		{
@@ -1078,6 +1157,7 @@ static void ShowBindKeyDialog(HWND hwndParent)
 	gRecordStartTick = GetTickCount();
 	gbRecordingKey = TRUE;
 	RegisterRecordingRawInput(ghWndMain);
+	ApplyWindowDarkMode(hDlg);
 	ShowWindow(hDlg, SW_SHOW);
 	UpdateWindow(hDlg);
 	SetForegroundWindow(hDlg);
@@ -1113,6 +1193,8 @@ void ShowContextMenu(HWND hwnd, POINT pt)
 	{
 		uFlags |= TPM_LEFTALIGN;
 	}
+	// 在弹出菜单前刷新主题，确保原生菜单跟随系统深浅色
+	ApplyPreferredAppMode();
 	SetForegroundWindow(hwnd); 	// for correct popup tracking
 	TrackPopupMenuEx(hMenu, uFlags, pt.x, pt.y, hwnd, NULL);
 	DestroyMenu(hMenu);
@@ -1304,6 +1386,11 @@ void Shutdown(void)
 {
 	_tprintf(TEXT("Shutdown()...\n"));
 	StopBroadcastThread();
+	if (ghDarkBgBrush)
+	{
+		DeleteObject(ghDarkBgBrush);
+		ghDarkBgBrush = NULL;
+	}
 	DeleteNotificationIcon();
 	_tprintf(TEXT("...END: Shutdown()\n"));
 }
@@ -1503,10 +1590,50 @@ BOOL SetLightDark(DWORD light)
 		return FALSE;
 	}
 
-	// Set the ColorPrevalence key
-	DWORD colorPrevalence = 0;		// HACK: Force off for now as we don't know the previous state (TODO: Option to set this value in dark mode)
-	if (light) colorPrevalence = 0;	// Always off in light mode?
-	lErrorCode = RegSetValueEx(hKey, valueColorPrevalence, 0, REG_DWORD, (const BYTE *)&colorPrevalence, sizeof(colorPrevalence));
+	// 保存并恢复用户的 ColorPrevalence（在开始菜单和任务栏上显示主题色）
+	if (light)
+	{
+		// 深色 -> 浅色前，先记住用户原本是否开启了主题色显示
+		DWORD curPrev = 0;
+		DWORD cbPrev = sizeof(curPrev);
+		if (RegGetValue(hKeyMain, subKey, valueColorPrevalence, RRF_RT_REG_DWORD, NULL, &curPrev, &cbPrev) == ERROR_SUCCESS)
+		{
+			gSavedColorPrevalence = curPrev;
+			gbSavedColorPrevalenceValid = TRUE;
+			if (!gbPortable)
+			{
+				HKEY hAppKey = NULL;
+				if (RegCreateKeyEx(hKeyMain, TEXT("SOFTWARE\\danielgjackson\\" TITLE_SAFE), 0, NULL, 0, KEY_SET_VALUE, NULL, &hAppKey, NULL) == ERROR_SUCCESS)
+				{
+					RegSetValueEx(hAppKey, TEXT("SavedColorPrevalence"), 0, REG_DWORD, (const BYTE *)&curPrev, sizeof(curPrev));
+					RegCloseKey(hAppKey);
+				}
+			}
+		}
+		DWORD offVal = 0;
+		lErrorCode = RegSetValueEx(hKey, valueColorPrevalence, 0, REG_DWORD, (const BYTE *)&offVal, sizeof(offVal));
+	}
+	else
+	{
+		// 浅色 -> 深色时，恢复用户原本的主题色显示设置
+		DWORD restoreVal = 0;
+		if (gbSavedColorPrevalenceValid)
+		{
+			restoreVal = gSavedColorPrevalence;
+		}
+		else if (!gbPortable)
+		{
+			DWORD saved = 0;
+			DWORD cbSaved = sizeof(saved);
+			if (RegGetValue(hKeyMain, TEXT("SOFTWARE\\danielgjackson\\" TITLE_SAFE), TEXT("SavedColorPrevalence"), RRF_RT_REG_DWORD, NULL, &saved, &cbSaved) == ERROR_SUCCESS)
+			{
+				restoreVal = saved;
+				gSavedColorPrevalence = saved;
+				gbSavedColorPrevalenceValid = TRUE;
+			}
+		}
+		lErrorCode = RegSetValueEx(hKey, valueColorPrevalence, 0, REG_DWORD, (const BYTE *)&restoreVal, sizeof(restoreVal));
+	}
 	if (lErrorCode != ERROR_SUCCESS)
 	{
 		_tprintf(TEXT("ERROR: RegSetValueEx() failed (%d): %ls - %ls\n"), lErrorCode, subKey, valueColorPrevalence);
@@ -2080,6 +2207,9 @@ int run(int argc, TCHAR *argv[], HINSTANCE hInstance, BOOL hasConsole)
 	if (gbImmediatelyExit) {
 		return gbQuery ? IsLight() : 0;
 	}
+
+	// 初始化原生深色/浅色菜单支持
+	ApplyPreferredAppMode();
 
 	// Initialize common controls
 	INITCOMMONCONTROLSEX icce = {0};
