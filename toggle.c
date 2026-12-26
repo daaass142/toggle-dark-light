@@ -171,6 +171,21 @@ static HBRUSH GetDarkBgBrush(void)
 	return ghDarkBgBrush;
 }
 
+static void ReleaseDarkBgBrush(void)
+{
+	if (ghDarkBgBrush)
+	{
+		DeleteObject(ghDarkBgBrush);
+		ghDarkBgBrush = NULL;
+	}
+}
+
+// 归还空闲物理内存页给系统（仅在启动完成、弹窗关闭、广播完成等低频时机调用）
+static void TrimProcessMemory(void)
+{
+	SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+}
+
 NOTIFYICONDATA nid = {0};
 
 // Redirect standard I/O to a console
@@ -518,16 +533,34 @@ static void FormatHexBytes(const BYTE *data, UINT len, TCHAR *buf, size_t bufLen
 
 static BOOL GetConfigIniPath(TCHAR *outPath, size_t outLen)
 {
-	if (!outPath || outLen < 16) return FALSE;
-	TCHAR modulePath[MAX_PATH] = TEXT("");
-	DWORD len = GetModuleFileName(NULL, modulePath, MAX_PATH);
-	if (len == 0 || len >= MAX_PATH) return FALSE;
+	if (!outPath || outLen < 32) return FALSE;
 
-	TCHAR *lastSlash = _tcsrchr(modulePath, TEXT('\\'));
-	if (!lastSlash) return FALSE;
-	*(lastSlash + 1) = TEXT('\0');
+	TCHAR baseDir[MAX_PATH] = TEXT("");
+	DWORD len = GetEnvironmentVariable(TEXT("USERPROFILE"), baseDir, MAX_PATH);
+	if (len == 0 || len >= MAX_PATH)
+	{
+		len = GetEnvironmentVariable(TEXT("APPDATA"), baseDir, MAX_PATH);
+		if (len == 0 || len >= MAX_PATH) return FALSE;
+	}
 
-	_sntprintf(outPath, outLen, TEXT("%stoggle.ini"), modulePath);
+	// 去掉末尾多余的反斜杠
+	while (len > 0 && baseDir[len - 1] == TEXT('\\'))
+	{
+		baseDir[--len] = TEXT('\0');
+	}
+
+	TCHAR configDir[MAX_PATH] = TEXT("");
+	int dirWritten = _sntprintf(configDir, MAX_PATH, TEXT("%s\\.toggle-dark-light"), baseDir);
+	if (dirWritten < 0 || dirWritten >= MAX_PATH) return FALSE;
+
+	if (!CreateDirectory(configDir, NULL))
+	{
+		DWORD err = GetLastError();
+		if (err != ERROR_ALREADY_EXISTS) return FALSE;
+	}
+
+	int fileWritten = _sntprintf(outPath, outLen, TEXT("%s\\toggle.ini"), configDir);
+	if (fileWritten < 0 || (size_t)fileWritten >= outLen) return FALSE;
 	outPath[outLen - 1] = TEXT('\0');
 	return TRUE;
 }
@@ -610,7 +643,7 @@ static void LoadKeyBinding(void)
 {
 	memset(&gKeyBinding, 0, sizeof(gKeyBinding));
 
-	// 优先从 exe 同目录 toggle.ini 加载（真正便携、记事本可读）
+	// 优先从用户目录 %USERPROFILE%\.toggle-dark-light\toggle.ini 加载
 	TCHAR iniPath[MAX_PATH] = TEXT("");
 	if (GetConfigIniPath(iniPath, sizeof(iniPath) / sizeof(iniPath[0])))
 	{
@@ -641,7 +674,7 @@ static void LoadKeyBinding(void)
 		}
 	}
 
-	// 若同目录无 toggle.ini，则兼容读取旧版注册表配置
+	// 若用户目录无 toggle.ini，则兼容读取旧版注册表配置
 	if (gbPortable) return;
 
 	HKEY hKeyMain = HKEY_CURRENT_USER;
@@ -663,7 +696,7 @@ static void LoadKeyBinding(void)
 
 static void SaveKeyBinding(const KeyBinding *binding)
 {
-	// 优先写入 exe 同目录 toggle.ini；只有目录不可写时才回退到注册表
+	// 优先写入用户目录 toggle.ini；只有不可写时才回退到注册表
 	TCHAR iniPath[MAX_PATH] = TEXT("");
 	if (GetConfigIniPath(iniPath, sizeof(iniPath) / sizeof(iniPath[0])))
 	{
@@ -1190,7 +1223,9 @@ static LRESULT CALLBACK BindKeyDlgProc(HWND hwnd, UINT message, WPARAM wParam, L
 		gbRecordVendorHid = FALSE;
 		ghWndBindDlg = NULL;
 		ghBindStatus = NULL;
+		ReleaseDarkBgBrush();
 		RegisterActiveRawInput(ghWndMain);
+		TrimProcessMemory();
 		return 0;
 	}
 	return DefWindowProc(hwnd, message, wParam, lParam);
@@ -1666,6 +1701,8 @@ static DWORD WINAPI BroadcastThreadProc(LPVOID lpParam)
 			lastHandledSeq = targetSeq;
 			BroadcastThemeChangeSync();
 		}
+		// 一批广播结束后归还多余工作集内存
+		TrimProcessMemory();
 	}
 	return 0;
 }
@@ -2060,6 +2097,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 							ShellExecute(NULL, TEXT("open"), openFilename.lpstrFile, NULL, NULL, SW_SHOW);
 						}
 					}
+					TrimProcessMemory();
 				}
 				break;
 			case IDM_ABOUT:
@@ -2104,6 +2142,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 							QueryUpdate();
 						}
 					}
+					TrimProcessMemory();
 				}
 				break;
 			case IDM_EXIT:
@@ -2407,6 +2446,7 @@ int run(int argc, TCHAR *argv[], HINSTANCE hInstance, BOOL hasConsole)
 	{
 		LoadKeyBinding();
 		RegisterActiveRawInput(ghWndMain);
+		TrimProcessMemory();
 	}
 
 	MSG msg;
