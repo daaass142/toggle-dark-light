@@ -128,6 +128,17 @@ UINT gRegisteredRidCount = 0;
 static HBRUSH ghDarkBgBrush = NULL;
 static BOOL gbSavedColorPrevalenceValid = FALSE;
 static DWORD gSavedColorPrevalence = 0;
+
+typedef struct {
+	BOOL valid;
+	DWORD systemLight;
+	DWORD appsLight;
+	DWORD colorPrevalence;
+} ThemeSnapshot;
+
+static ThemeSnapshot gLightSnapshot = { FALSE, 1, 1, 0 };
+static ThemeSnapshot gDarkSnapshot = { FALSE, 0, 0, 0 };
+static BOOL gbSnapshotsLoaded = FALSE;
 extern HFONT hDlgFont;
 int IsLight(void);
 void ToggleDarkLight(BOOL notify);
@@ -637,6 +648,71 @@ static BOOL LoadColorPrevalenceFromConfig(DWORD *outValue)
 		}
 	}
 	return FALSE;
+}
+
+static void LoadThemeSnapshots(void)
+{
+	if (gbSnapshotsLoaded) return;
+	gbSnapshotsLoaded = TRUE;
+
+	TCHAR iniPath[MAX_PATH] = TEXT("");
+	if (GetConfigIniPath(iniPath, sizeof(iniPath) / sizeof(iniPath[0])))
+	{
+		int lSys = GetPrivateProfileInt(TEXT("Theme"), TEXT("LightSystem"), -1, iniPath);
+		int lApps = GetPrivateProfileInt(TEXT("Theme"), TEXT("LightApps"), -1, iniPath);
+		int lPrev = GetPrivateProfileInt(TEXT("Theme"), TEXT("LightColorPrevalence"), -1, iniPath);
+		if ((lSys == 0 || lSys == 1) && (lApps == 0 || lApps == 1) && (lPrev == 0 || lPrev == 1))
+		{
+			gLightSnapshot.valid = TRUE;
+			gLightSnapshot.systemLight = (DWORD)lSys;
+			gLightSnapshot.appsLight = (DWORD)lApps;
+			gLightSnapshot.colorPrevalence = (DWORD)lPrev;
+		}
+
+		int dSys = GetPrivateProfileInt(TEXT("Theme"), TEXT("DarkSystem"), -1, iniPath);
+		int dApps = GetPrivateProfileInt(TEXT("Theme"), TEXT("DarkApps"), -1, iniPath);
+		int dPrev = GetPrivateProfileInt(TEXT("Theme"), TEXT("DarkColorPrevalence"), -1, iniPath);
+		if ((dSys == 0 || dSys == 1) && (dApps == 0 || dApps == 1) && (dPrev == 0 || dPrev == 1))
+		{
+			gDarkSnapshot.valid = TRUE;
+			gDarkSnapshot.systemLight = (DWORD)dSys;
+			gDarkSnapshot.appsLight = (DWORD)dApps;
+			gDarkSnapshot.colorPrevalence = (DWORD)dPrev;
+		}
+	}
+
+	// 兼容旧版只保存了 SavedColorPrevalence 的配置
+	if (!gDarkSnapshot.valid)
+	{
+		DWORD savedPrev = 0;
+		if (LoadColorPrevalenceFromConfig(&savedPrev))
+		{
+			gDarkSnapshot.valid = TRUE;
+			gDarkSnapshot.systemLight = 0;
+			gDarkSnapshot.appsLight = 0;
+			gDarkSnapshot.colorPrevalence = savedPrev;
+		}
+	}
+}
+
+static void SaveThemeSnapshot(BOOL isLightSide, const ThemeSnapshot *snap)
+{
+	if (!snap) return;
+	TCHAR iniPath[MAX_PATH] = TEXT("");
+	if (!GetConfigIniPath(iniPath, sizeof(iniPath) / sizeof(iniPath[0]))) return;
+
+	if (isLightSide)
+	{
+		WriteIniUInt(iniPath, TEXT("Theme"), TEXT("LightSystem"), (unsigned int)snap->systemLight);
+		WriteIniUInt(iniPath, TEXT("Theme"), TEXT("LightApps"), (unsigned int)snap->appsLight);
+		WriteIniUInt(iniPath, TEXT("Theme"), TEXT("LightColorPrevalence"), (unsigned int)snap->colorPrevalence);
+	}
+	else
+	{
+		WriteIniUInt(iniPath, TEXT("Theme"), TEXT("DarkSystem"), (unsigned int)snap->systemLight);
+		WriteIniUInt(iniPath, TEXT("Theme"), TEXT("DarkApps"), (unsigned int)snap->appsLight);
+		WriteIniUInt(iniPath, TEXT("Theme"), TEXT("DarkColorPrevalence"), (unsigned int)snap->colorPrevalence);
+	}
 }
 
 static void LoadKeyBinding(void)
@@ -1588,30 +1664,22 @@ int IsLight(void)
 {
 	HKEY hKeyMain = HKEY_CURRENT_USER;
 	const TCHAR *subKey = TEXT("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
-	const TCHAR *value = TEXT("SystemUsesLightTheme");
-	
+	const TCHAR *valueApps = TEXT("AppsUseLightTheme");
+	const TCHAR *valueSystem = TEXT("SystemUsesLightTheme");
+
 	DWORD dwData = (DWORD)-1;
-	
-	HKEY hKey = NULL;
-	LSTATUS lErrorCode = RegOpenKeyEx(hKeyMain, subKey, 0, KEY_NOTIFY, &hKey);
-	if (lErrorCode != ERROR_SUCCESS)
-	{
-		_tprintf(TEXT("ERROR: RegOpenKeyEx() failed (%d): %ls\n"), lErrorCode, subKey);
-		return -1;
-	}
-	
-	// Query current value
-	DWORD dwFlags = RRF_RT_REG_DWORD;
 	DWORD cbData = sizeof(dwData);
-	lErrorCode = RegGetValue(hKeyMain, subKey, value, dwFlags, NULL, &dwData, &cbData);
-	RegCloseKey(hKey);
-	if (lErrorCode != ERROR_SUCCESS)
+	// 优先按 AppsUseLightTheme 判断：浅色自定义模式（深色任务栏+浅色应用）仍识别为浅色侧
+	LSTATUS lErrorCode = RegGetValue(hKeyMain, subKey, valueApps, RRF_RT_REG_DWORD, NULL, &dwData, &cbData);
+	if (lErrorCode != ERROR_SUCCESS || (dwData != 0 && dwData != 1))
 	{
-		_tprintf(TEXT("ERROR: RegGetValue() failed (%d): %ls\n"), lErrorCode, subKey);
-		return (DWORD)-1;
+		cbData = sizeof(dwData);
+		lErrorCode = RegGetValue(hKeyMain, subKey, valueSystem, RRF_RT_REG_DWORD, NULL, &dwData, &cbData);
 	}
-	
-	if (dwData == 0 || dwData == 1) return dwData;	// 1=light, 0=dark
+	if (lErrorCode == ERROR_SUCCESS && (dwData == 0 || dwData == 1))
+	{
+		return (int)dwData;	// 1=light, 0=dark
+	}
 	return -1;	// error
 }
 
@@ -1754,7 +1822,63 @@ BOOL SetLightDark(DWORD light)
 	const TCHAR *valueSystem = TEXT("SystemUsesLightTheme");
 	const TCHAR *valueApps = TEXT("AppsUseLightTheme");
 	const TCHAR *valueColorPrevalence = TEXT("ColorPrevalence");
-	
+
+	LoadThemeSnapshots();
+
+	// 读取切换前的完整状态，用于双向快照保存（支持自定义浅色与自定义深色）
+	DWORD curSys = light ? 0 : 1;
+	DWORD curApps = light ? 0 : 1;
+	DWORD curPrev = 0;
+	DWORD cb = sizeof(DWORD);
+	BOOL hasCurSys = (RegGetValue(hKeyMain, subKey, valueSystem, RRF_RT_REG_DWORD, NULL, &curSys, &cb) == ERROR_SUCCESS);
+	cb = sizeof(DWORD);
+	BOOL hasCurApps = (RegGetValue(hKeyMain, subKey, valueApps, RRF_RT_REG_DWORD, NULL, &curApps, &cb) == ERROR_SUCCESS);
+	cb = sizeof(DWORD);
+	BOOL hasCurPrev = (RegGetValue(hKeyMain, subKey, valueColorPrevalence, RRF_RT_REG_DWORD, NULL, &curPrev, &cb) == ERROR_SUCCESS);
+
+	if (hasCurSys && hasCurApps)
+	{
+		ThemeSnapshot curSnap = { TRUE, curSys ? 1U : 0U, curApps ? 1U : 0U, (hasCurPrev && curPrev) ? 1U : 0U };
+		if (light)
+		{
+			// 当前在深色侧 -> 切去浅色前保存深色快照（仅内容变化时落盘）
+			if (curSnap.appsLight == 0 && (!gDarkSnapshot.valid ||
+				gDarkSnapshot.systemLight != curSnap.systemLight ||
+				gDarkSnapshot.appsLight != curSnap.appsLight ||
+				gDarkSnapshot.colorPrevalence != curSnap.colorPrevalence))
+			{
+				gDarkSnapshot = curSnap;
+				SaveThemeSnapshot(FALSE, &gDarkSnapshot);
+			}
+		}
+		else
+		{
+			// 当前在浅色侧 -> 切去深色前保存浅色快照（保留深色任务栏+浅色应用等自定义组合）
+			if (curSnap.appsLight == 1 && (!gLightSnapshot.valid ||
+				gLightSnapshot.systemLight != curSnap.systemLight ||
+				gLightSnapshot.appsLight != curSnap.appsLight ||
+				gLightSnapshot.colorPrevalence != curSnap.colorPrevalence))
+			{
+				gLightSnapshot = curSnap;
+				SaveThemeSnapshot(TRUE, &gLightSnapshot);
+			}
+		}
+	}
+
+	ThemeSnapshot target = light ? gLightSnapshot : gDarkSnapshot;
+	// 防止手动改动后两份快照的 appsLight 撞成一样导致按不动
+	if (light && target.appsLight != 1)
+	{
+		target.systemLight = 1;
+		target.appsLight = 1;
+		target.colorPrevalence = 0;
+	}
+	else if (!light && target.appsLight != 0)
+	{
+		target.systemLight = 0;
+		target.appsLight = 0;
+	}
+
 	HKEY hKey = NULL;
 	LSTATUS lErrorCode = RegOpenKeyEx(hKeyMain, subKey, 0, KEY_SET_VALUE, &hKey);
 	if (lErrorCode != ERROR_SUCCESS)
@@ -1763,17 +1887,15 @@ BOOL SetLightDark(DWORD light)
 		return FALSE;
 	}
 
-	// Set the system key
-	lErrorCode = RegSetValueEx(hKey, valueSystem, 0, REG_DWORD, (const BYTE *)&light, sizeof(light));
+	lErrorCode = RegSetValueEx(hKey, valueSystem, 0, REG_DWORD, (const BYTE *)&target.systemLight, sizeof(target.systemLight));
 	if (lErrorCode != ERROR_SUCCESS)
 	{
 		_tprintf(TEXT("ERROR: RegSetValueEx() failed (%d): %ls - %ls\n"), lErrorCode, subKey, valueSystem);
 		RegCloseKey(hKey);
 		return FALSE;
 	}
-	
-	// Set the apps key
-	lErrorCode = RegSetValueEx(hKey, valueApps, 0, REG_DWORD, (const BYTE *)&light, sizeof(light));
+
+	lErrorCode = RegSetValueEx(hKey, valueApps, 0, REG_DWORD, (const BYTE *)&target.appsLight, sizeof(target.appsLight));
 	if (lErrorCode != ERROR_SUCCESS)
 	{
 		_tprintf(TEXT("ERROR: RegSetValueEx() failed (%d): %ls - %ls\n"), lErrorCode, subKey, valueApps);
@@ -1781,36 +1903,10 @@ BOOL SetLightDark(DWORD light)
 		return FALSE;
 	}
 
-	// 保存并恢复用户的 ColorPrevalence（在开始菜单和任务栏上显示主题色）
-	if (light)
-	{
-		// 深色 -> 浅色前，先记住用户原本是否开启了主题色显示
-		DWORD curPrev = 0;
-		DWORD cbPrev = sizeof(curPrev);
-		if (RegGetValue(hKeyMain, subKey, valueColorPrevalence, RRF_RT_REG_DWORD, NULL, &curPrev, &cbPrev) == ERROR_SUCCESS)
-		{
-			gSavedColorPrevalence = curPrev;
-			gbSavedColorPrevalenceValid = TRUE;
-			SaveColorPrevalenceToConfig(curPrev);
-		}
-		DWORD offVal = 0;
-		lErrorCode = RegSetValueEx(hKey, valueColorPrevalence, 0, REG_DWORD, (const BYTE *)&offVal, sizeof(offVal));
-	}
-	else
-	{
-		// 浅色 -> 深色时，恢复用户原本的主题色显示设置
-		DWORD restoreVal = 0;
-		if (gbSavedColorPrevalenceValid)
-		{
-			restoreVal = gSavedColorPrevalence;
-		}
-		else if (LoadColorPrevalenceFromConfig(&restoreVal))
-		{
-			gSavedColorPrevalence = restoreVal;
-			gbSavedColorPrevalenceValid = TRUE;
-		}
-		lErrorCode = RegSetValueEx(hKey, valueColorPrevalence, 0, REG_DWORD, (const BYTE *)&restoreVal, sizeof(restoreVal));
-	}
+	// 兼容旧状态变量
+	gSavedColorPrevalence = target.colorPrevalence;
+	gbSavedColorPrevalenceValid = TRUE;
+	lErrorCode = RegSetValueEx(hKey, valueColorPrevalence, 0, REG_DWORD, (const BYTE *)&target.colorPrevalence, sizeof(target.colorPrevalence));
 	if (lErrorCode != ERROR_SUCCESS)
 	{
 		_tprintf(TEXT("ERROR: RegSetValueEx() failed (%d): %ls - %ls\n"), lErrorCode, subKey, valueColorPrevalence);
