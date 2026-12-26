@@ -480,6 +480,9 @@ BOOL Notify(TCHAR *message)
 	return TRUE;
 }
 
+static BOOL GetUserExePath(TCHAR *outPath, size_t outLen);
+static BOOL ReplaceExistingInstance(HWND hSelf);
+
 bool AutoStart(bool change, bool startup)
 {
 	bool retVal = false;
@@ -487,11 +490,14 @@ bool AutoStart(bool change, bool startup)
 	TCHAR *subKey = TEXT("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run");
 	TCHAR *value = TITLE_SAFE;
 
-	TCHAR szModuleFileName[MAX_PATH];
-	GetModuleFileName(NULL, szModuleFileName, sizeof(szModuleFileName) / sizeof(szModuleFileName[0]));
+	TCHAR szTargetFileName[MAX_PATH] = TEXT("");
+	if (!GetUserExePath(szTargetFileName, sizeof(szTargetFileName) / sizeof(szTargetFileName[0])))
+	{
+		GetModuleFileName(NULL, szTargetFileName, sizeof(szTargetFileName) / sizeof(szTargetFileName[0]));
+	}
 
 	TCHAR szQuotedFileName[MAX_PATH + 2];
-	_sntprintf(szQuotedFileName, sizeof(szQuotedFileName) / sizeof(szQuotedFileName[0]), TEXT("\"%Ts\""), szModuleFileName);
+	_sntprintf(szQuotedFileName, sizeof(szQuotedFileName) / sizeof(szQuotedFileName[0]), TEXT("\"%Ts\""), szTargetFileName);
 
 	TCHAR szAutoStartValue[MAX_PATH + 32];
 	_sntprintf(szAutoStartValue, sizeof(szAutoStartValue) / sizeof(szAutoStartValue[0]), TEXT("%Ts /AUTOSTART"), szQuotedFileName);
@@ -542,9 +548,9 @@ bool AutoStart(bool change, bool startup)
 
 static void FormatHexBytes(const BYTE *data, UINT len, TCHAR *buf, size_t bufLen);
 
-static BOOL GetConfigIniPath(TCHAR *outPath, size_t outLen)
+static BOOL GetUserConfigDir(TCHAR *outDir, size_t outLen)
 {
-	if (!outPath || outLen < 32) return FALSE;
+	if (!outDir || outLen < 32) return FALSE;
 
 	TCHAR baseDir[MAX_PATH] = TEXT("");
 	DWORD len = GetEnvironmentVariable(TEXT("USERPROFILE"), baseDir, MAX_PATH);
@@ -554,26 +560,135 @@ static BOOL GetConfigIniPath(TCHAR *outPath, size_t outLen)
 		if (len == 0 || len >= MAX_PATH) return FALSE;
 	}
 
-	// 去掉末尾多余的反斜杠
 	while (len > 0 && baseDir[len - 1] == TEXT('\\'))
 	{
 		baseDir[--len] = TEXT('\0');
 	}
 
-	TCHAR configDir[MAX_PATH] = TEXT("");
-	int dirWritten = _sntprintf(configDir, MAX_PATH, TEXT("%s\\.toggle-dark-light"), baseDir);
-	if (dirWritten < 0 || dirWritten >= MAX_PATH) return FALSE;
+	int dirWritten = _sntprintf(outDir, outLen, TEXT("%s\\.toggle-dark-light"), baseDir);
+	if (dirWritten < 0 || (size_t)dirWritten >= outLen) return FALSE;
+	outDir[outLen - 1] = TEXT('\0');
 
-	if (!CreateDirectory(configDir, NULL))
+	if (!CreateDirectory(outDir, NULL))
 	{
 		DWORD err = GetLastError();
 		if (err != ERROR_ALREADY_EXISTS) return FALSE;
 	}
+	return TRUE;
+}
 
+static BOOL GetUserExePath(TCHAR *outPath, size_t outLen)
+{
+	TCHAR configDir[MAX_PATH] = TEXT("");
+	if (!GetUserConfigDir(configDir, sizeof(configDir) / sizeof(configDir[0]))) return FALSE;
+	int written = _sntprintf(outPath, outLen, TEXT("%s\\toggle.exe"), configDir);
+	if (written < 0 || (size_t)written >= outLen) return FALSE;
+	outPath[outLen - 1] = TEXT('\0');
+	return TRUE;
+}
+
+static BOOL GetConfigIniPath(TCHAR *outPath, size_t outLen)
+{
+	TCHAR configDir[MAX_PATH] = TEXT("");
+	if (!GetUserConfigDir(configDir, sizeof(configDir) / sizeof(configDir[0]))) return FALSE;
 	int fileWritten = _sntprintf(outPath, outLen, TEXT("%s\\toggle.ini"), configDir);
 	if (fileWritten < 0 || (size_t)fileWritten >= outLen) return FALSE;
 	outPath[outLen - 1] = TEXT('\0');
 	return TRUE;
+}
+
+// 如果开机自启注册表项已存在，则同步更新为最新的用户目录固定路径
+static void SyncAutoStartIfEnabled(void)
+{
+	HKEY hKey = NULL;
+	const TCHAR *subKey = TEXT("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run");
+	const TCHAR *value = TITLE_SAFE;
+	TCHAR existing[MAX_PATH + 64] = TEXT("");
+	DWORD cbExisting = sizeof(existing);
+	if (RegGetValue(HKEY_CURRENT_USER, subKey, value, RRF_RT_REG_SZ, NULL, existing, &cbExisting) == ERROR_SUCCESS)
+	{
+		if (RegOpenKeyEx(HKEY_CURRENT_USER, subKey, 0, KEY_SET_VALUE, &hKey) == ERROR_SUCCESS)
+		{
+			TCHAR targetExe[MAX_PATH] = TEXT("");
+			if (GetUserExePath(targetExe, sizeof(targetExe) / sizeof(targetExe[0])))
+			{
+				TCHAR autoStartVal[MAX_PATH + 32] = TEXT("");
+				_sntprintf(autoStartVal, sizeof(autoStartVal) / sizeof(autoStartVal[0]), TEXT("\"%s\" /AUTOSTART"), targetExe);
+				RegSetValueEx(hKey, value, 0, REG_SZ, (const BYTE *)autoStartVal, (DWORD)((_tcslen(autoStartVal) + 1) * sizeof(TCHAR)));
+			}
+			RegCloseKey(hKey);
+		}
+	}
+}
+
+// 方案 B：从任意位置打开新版 toggle.exe 时，自动结束旧实例、覆盖用户目录副本并无缝移交运行
+static BOOL TryInstallAndHandoffToUserDir(const TCHAR *currentExe)
+{
+	TCHAR targetExe[MAX_PATH] = TEXT("");
+	if (!GetUserExePath(targetExe, sizeof(targetExe) / sizeof(targetExe[0])))
+	{
+		return FALSE;
+	}
+
+	TCHAR fullCurrent[MAX_PATH] = TEXT("");
+	TCHAR fullTarget[MAX_PATH] = TEXT("");
+	if (!GetFullPathName(currentExe, MAX_PATH, fullCurrent, NULL) ||
+		!GetFullPathName(targetExe, MAX_PATH, fullTarget, NULL))
+	{
+		return FALSE;
+	}
+
+	// 已经在用户目录里运行，直接正常启动
+	if (_tcsicmp(fullCurrent, fullTarget) == 0)
+	{
+		return FALSE;
+	}
+
+	_tprintf(TEXT("INSTALL: 正在同步到用户目录 %s...\n"), fullTarget);
+
+	// 先结束正在运行的旧实例，释放用户目录 toggle.exe 的文件锁
+	ReplaceExistingInstance(NULL);
+
+	// 复制覆盖（短暂重试，避开进程退出瞬间句柄未完全释放的竞态）
+	BOOL copied = FALSE;
+	for (int attempt = 0; attempt < 15; attempt++)
+	{
+		if (CopyFile(fullCurrent, fullTarget, FALSE))
+		{
+			copied = TRUE;
+			break;
+		}
+		Sleep(100);
+	}
+	if (!copied)
+	{
+		_ftprintf(stderr, TEXT("WARNING: 复制到用户目录失败 (%lu)，继续在当前路径运行。\n"), (unsigned long)GetLastError());
+		return FALSE;
+	}
+
+	// 若用户此前已开启开机自启，自动修正为指向用户目录副本
+	SyncAutoStartIfEnabled();
+
+	// 构造移交命令行，附加 /FROM_HANDOFF 避免任何循环
+	TCHAR cmdLine[MAX_PATH + 96] = TEXT("");
+	_sntprintf(cmdLine, sizeof(cmdLine) / sizeof(cmdLine[0]), TEXT("\"%s\" /FROM_HANDOFF%s%s"),
+		fullTarget,
+		gbAutoStart ? TEXT(" /AUTOSTART") : TEXT(""),
+		gbNotify ? TEXT("") : TEXT(" /NONOTIFY"));
+
+	STARTUPINFO si = { 0 };
+	si.cb = sizeof(si);
+	PROCESS_INFORMATION pi = { 0 };
+	if (CreateProcess(fullTarget, cmdLine, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))
+	{
+		CloseHandle(pi.hThread);
+		CloseHandle(pi.hProcess);
+		_tprintf(TEXT("INSTALL: 已移交用户目录实例运行，当前临时进程退出。\n"));
+		return TRUE;
+	}
+
+	_ftprintf(stderr, TEXT("WARNING: 启动用户目录实例失败 (%lu)，继续在当前路径运行。\n"), (unsigned long)GetLastError());
+	return FALSE;
 }
 
 static UINT ParseHexBytes(const TCHAR *hexStr, BYTE *out, UINT maxLen)
@@ -2397,6 +2512,8 @@ int run(int argc, TCHAR *argv[], HINSTANCE hInstance, BOOL hasConsole)
 	_stprintf(gUserAgent, TEXT("%s/%u.%u.%u.%u\n"), USER_AGENT_BASE, (unsigned int)gVersion[0], (unsigned int)gVersion[1], (unsigned int)gVersion[2], (unsigned int)gVersion[3]);
 
 	BOOL bShowHelp = FALSE;
+	BOOL bFromHandoff = FALSE;
+	BOOL bNoInstall = FALSE;
 	int positional = 0;
 	int errors = 0;
 
@@ -2411,6 +2528,8 @@ int run(int argc, TCHAR *argv[], HINSTANCE hInstance, BOOL hasConsole)
 		else if (_tcsicmp(argv[i], TEXT("/PORTABLE")) == 0) { gbPortable = TRUE; }
 		else if (_tcsicmp(argv[i], TEXT("/NOPORTABLE")) == 0) { gbPortable = FALSE; }	// Allow override
 		else if (_tcsicmp(argv[i], TEXT("/ALLOWDUPLICATE")) == 0) { gbAllowDuplicate = TRUE; }
+		else if (_tcsicmp(argv[i], TEXT("/FROM_HANDOFF")) == 0) { bFromHandoff = TRUE; }
+		else if (_tcsicmp(argv[i], TEXT("/NOINSTALL")) == 0) { bNoInstall = TRUE; }
 		else if (_tcsicmp(argv[i], TEXT("/EXIT")) == 0) { gbImmediatelyExit = TRUE; }
 		else if (_tcsicmp(argv[i], TEXT("/DARK")) == 0) { gbSetLight = FALSE; gbSetDark = TRUE; }
 		else if (_tcsicmp(argv[i], TEXT("/LIGHT")) == 0) { gbSetLight = TRUE; gbSetDark = FALSE; }
@@ -2464,6 +2583,15 @@ int run(int argc, TCHAR *argv[], HINSTANCE hInstance, BOOL hasConsole)
 			MessageBox(NULL, msg, TITLE, MB_OK | MB_ICONERROR);
 		}
 		return -1;
+	}
+
+	// 常规双击启动时：若不在用户目录则复制覆盖并无缝移交运行（命令行/调试/便携显式参数除外）
+	if (!gbImmediatelyExit && !gbAllowDuplicate && !gbPortable && !bFromHandoff && !bNoInstall && !gbHasConsole)
+	{
+		if (TryInstallAndHandoffToUserDir(szModuleFileName))
+		{
+			return 0;
+		}
 	}
 
 	// Options to change mode at start (can combine with /EXIT)
