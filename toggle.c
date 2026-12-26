@@ -65,11 +65,15 @@
 #define BIND_REG_VERSION	1
 #define BIND_REG_VALUE		TEXT("CustomKeyBinding")
 #define BIND_DLG_CLASS		TEXT("ToggleBindKeyDlg")
+#define ABOUT_DLG_CLASS		TEXT("ToggleAboutDlg")
 #define IDC_BIND_STATUS		201
 #define IDC_BIND_SAVE		202
 #define IDC_BIND_CLEAR		203
 #define IDC_BIND_CANCEL		204
 #define IDC_BIND_VENDOR_HID	205
+#define IDC_ABOUT_HOME		301
+#define IDC_ABOUT_UPDATE	302
+#define IDC_ABOUT_OK		303
 
 typedef enum {
 	BIND_NONE = 0,
@@ -123,6 +127,7 @@ DWORD gRecordStartTick = 0;
 BOOL gbKeyHeld = FALSE;
 HWND ghWndBindDlg = NULL;
 HWND ghBindStatus = NULL;
+HWND ghWndAboutDlg = NULL;
 RAWINPUTDEVICE gRegisteredRids[MAX_REGISTERED_RIDS];
 UINT gRegisteredRidCount = 0;
 static HBRUSH ghDarkBgBrush = NULL;
@@ -159,19 +164,40 @@ static void ApplyPreferredAppMode(void)
 static void ApplyWindowDarkMode(HWND hwnd)
 {
 	typedef HRESULT (WINAPI *PFN_DwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
+	typedef HRESULT (WINAPI *PFN_SetWindowTheme)(HWND, LPCWSTR, LPCWSTR);
 	static PFN_DwmSetWindowAttribute sDwmSet = NULL;
+	static PFN_SetWindowTheme sSetTheme = NULL;
 	static BOOL sLoaded = FALSE;
 	if (!sLoaded)
 	{
 		HMODULE hDwm = LoadLibrary(TEXT("dwmapi.dll"));
 		if (hDwm) sDwmSet = (PFN_DwmSetWindowAttribute)(void *)GetProcAddress(hDwm, "DwmSetWindowAttribute");
+		HMODULE hUx = LoadLibrary(TEXT("uxtheme.dll"));
+		if (hUx) sSetTheme = (PFN_SetWindowTheme)(void *)GetProcAddress(hUx, "SetWindowTheme");
 		sLoaded = TRUE;
 	}
-	if (!sDwmSet || !hwnd) return;
+	if (!hwnd) return;
 	BOOL isDark = (IsLight() == 0);
-	if (FAILED(sDwmSet(hwnd, 20, &isDark, sizeof(isDark))))
+	if (sDwmSet)
 	{
-		sDwmSet(hwnd, 19, &isDark, sizeof(isDark));
+		if (FAILED(sDwmSet(hwnd, 20, &isDark, sizeof(isDark))))
+		{
+			sDwmSet(hwnd, 19, &isDark, sizeof(isDark));
+		}
+	}
+	// 同步子控件（按钮等）原生深浅色视觉样式
+	if (sSetTheme)
+	{
+		HWND hChild = GetWindow(hwnd, GW_CHILD);
+		while (hChild)
+		{
+			TCHAR cls[32] = TEXT("");
+			if (GetClassName(hChild, cls, 32) > 0 && _tcsicmp(cls, TEXT("Button")) == 0)
+			{
+				sSetTheme(hChild, isDark ? L"DarkMode_Explorer" : L"Explorer", NULL);
+			}
+			hChild = GetWindow(hChild, GW_HWNDNEXT);
+		}
 	}
 	SetWindowPos(hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 }
@@ -1414,7 +1440,7 @@ static LRESULT CALLBACK BindKeyDlgProc(HWND hwnd, UINT message, WPARAM wParam, L
 		gbRecordVendorHid = FALSE;
 		ghWndBindDlg = NULL;
 		ghBindStatus = NULL;
-		ReleaseDarkBgBrush();
+		if (!ghWndAboutDlg) ReleaseDarkBgBrush();
 		RegisterActiveRawInput(ghWndMain);
 		TrimProcessMemory();
 		return 0;
@@ -1537,6 +1563,206 @@ static void ShowBindKeyDialog(HWND hwndParent)
 	gRecordStartTick = GetTickCount();
 	gbRecordingKey = TRUE;
 	RegisterRecordingRawInput(ghWndMain);
+	ApplyWindowDarkMode(hDlg);
+	ShowWindow(hDlg, SW_SHOW);
+	UpdateWindow(hDlg);
+	SetForegroundWindow(hDlg);
+}
+
+static LRESULT CALLBACK AboutDlgProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+	switch (message)
+	{
+	case WM_COMMAND:
+		switch (LOWORD(wParam))
+		{
+		case IDC_ABOUT_HOME:
+			ShellExecute(hwnd, TEXT("open"), TEXT("https://github.com/danielgjackson/toggle-dark-light/#readme"), NULL, NULL, SW_SHOW);
+			return 0;
+		case IDC_ABOUT_UPDATE:
+			QueryUpdate();
+			return 0;
+		case IDC_ABOUT_OK:
+			DestroyWindow(hwnd);
+			return 0;
+		}
+		break;
+
+	case WM_SETTINGCHANGE:
+		if (lParam != 0 && _tcscmp((const TCHAR *)lParam, TEXT("ImmersiveColorSet")) == 0)
+		{
+			ApplyWindowDarkMode(hwnd);
+			InvalidateRect(hwnd, NULL, TRUE);
+		}
+		return 0;
+
+	case WM_ERASEBKGND:
+		if (IsLight() == 0)
+		{
+			RECT rc;
+			GetClientRect(hwnd, &rc);
+			FillRect((HDC)wParam, &rc, GetDarkBgBrush());
+			return 1;
+		}
+		break;
+
+	case WM_CTLCOLORDLG:
+		if (IsLight() == 0)
+		{
+			return (INT_PTR)GetDarkBgBrush();
+		}
+		break;
+
+	case WM_CTLCOLORSTATIC:
+	case WM_CTLCOLORBTN:
+		if (IsLight() == 0)
+		{
+			HDC hdc = (HDC)wParam;
+			SetTextColor(hdc, RGB(240, 240, 240));
+			SetBkColor(hdc, RGB(32, 32, 32));
+			return (INT_PTR)GetDarkBgBrush();
+		}
+		break;
+
+	case WM_KEYDOWN:
+		if (wParam == VK_ESCAPE)
+		{
+			DestroyWindow(hwnd);
+			return 0;
+		}
+		break;
+
+	case WM_CLOSE:
+		DestroyWindow(hwnd);
+		return 0;
+
+	case WM_DESTROY:
+		ghWndAboutDlg = NULL;
+		if (!ghWndBindDlg) ReleaseDarkBgBrush();
+		TrimProcessMemory();
+		return 0;
+	}
+	return DefWindowProc(hwnd, message, wParam, lParam);
+}
+
+static void ShowAboutDialog(HWND hwndParent)
+{
+	if (ghWndAboutDlg && IsWindow(ghWndAboutDlg))
+	{
+		SetForegroundWindow(ghWndAboutDlg);
+		return;
+	}
+
+	static BOOL sRegistered = FALSE;
+	if (!sRegistered)
+	{
+		WNDCLASSEX wc = { sizeof(wc) };
+		wc.lpfnWndProc = AboutDlgProc;
+		wc.hInstance = ghInstance;
+		wc.hIcon = LoadIcon(ghInstance, TEXT("MAINICON"));
+		wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+		wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+		wc.lpszClassName = ABOUT_DLG_CLASS;
+		RegisterClassEx(&wc);
+		sRegistered = TRUE;
+	}
+
+	HDC hdcScreen = GetDC(NULL);
+	int dpi = hdcScreen ? GetDeviceCaps(hdcScreen, LOGPIXELSY) : 96;
+	if (hdcScreen) ReleaseDC(NULL, hdcScreen);
+	if (dpi <= 0) dpi = 96;
+
+	DWORD dwStyle = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+	DWORD dwExStyle = WS_EX_TOPMOST | WS_EX_DLGMODALFRAME;
+
+	int clientW = ScaleDpi(440, dpi);
+	int clientH = ScaleDpi(185, dpi);
+	RECT rcWin = { 0, 0, clientW, clientH };
+	AdjustWindowRectEx(&rcWin, dwStyle, FALSE, dwExStyle);
+	int winW = rcWin.right - rcWin.left;
+	int winH = rcWin.bottom - rcWin.top;
+
+	RECT rcWork = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+	SystemParametersInfo(SPI_GETWORKAREA, 0, &rcWork, 0);
+	int posX = rcWork.left + ((rcWork.right - rcWork.left) - winW) / 2;
+	int posY = rcWork.top + ((rcWork.bottom - rcWork.top) - winH) / 2;
+
+	HWND hDlg = CreateWindowEx(
+		dwExStyle,
+		ABOUT_DLG_CLASS,
+		TEXT("关于 " TITLE),
+		dwStyle,
+		posX, posY, winW, winH,
+		hwndParent, NULL, ghInstance, NULL);
+	if (!hDlg) return;
+
+	ghWndAboutDlg = hDlg;
+
+	int margin = ScaleDpi(20, dpi);
+	int iconSize = ScaleDpi(48, dpi);
+	int textX = margin + iconSize + ScaleDpi(16, dpi);
+	int textW = clientW - textX - margin;
+
+	HWND hIcon = CreateWindowEx(0, TEXT("STATIC"), NULL,
+		WS_CHILD | WS_VISIBLE | SS_ICON | SS_REALSIZECONTROL,
+		margin, margin, iconSize, iconSize,
+		hDlg, NULL, ghInstance, NULL);
+	SendMessage(hIcon, STM_SETIMAGE, IMAGE_ICON, (LPARAM)LoadIcon(ghInstance, TEXT("MAINICON")));
+
+	TCHAR szHeader[128] = TEXT("");
+	_sntprintf(szHeader, sizeof(szHeader) / sizeof(szHeader[0]), TEXT("%s  V%d.%d.%d"), TITLE, gVersion[0], gVersion[1], gVersion[2]);
+
+	HWND hTitle = CreateWindowEx(0, TEXT("STATIC"), szHeader,
+		WS_CHILD | WS_VISIBLE | SS_LEFT,
+		textX, margin, textW, ScaleDpi(24, dpi),
+		hDlg, NULL, ghInstance, NULL);
+
+	HWND hDesc = CreateWindowEx(0, TEXT("STATIC"),
+		TEXT("一键切换 Windows 深色/浅色模式（支持自定义主题快照）。\r\n默认快捷键：Win+Shift+D，也可在右键菜单绑定任意键。"),
+		WS_CHILD | WS_VISIBLE | SS_LEFT,
+		textX, margin + ScaleDpi(28, dpi), textW, ScaleDpi(42, dpi),
+		hDlg, NULL, ghInstance, NULL);
+
+	HWND hFooter = CreateWindowEx(0, TEXT("STATIC"),
+		TEXT("基于 MIT 许可证开源，\u00A9" COPYRIGHT_YEAR " " COPYRIGHT_NAME "。"),
+		WS_CHILD | WS_VISIBLE | SS_LEFT,
+		margin, ScaleDpi(96, dpi), clientW - margin * 2, ScaleDpi(22, dpi),
+		hDlg, NULL, ghInstance, NULL);
+
+	int btnGap = ScaleDpi(10, dpi);
+	int btnH = ScaleDpi(32, dpi);
+	int btnY = clientH - margin - btnH;
+	int btnOkW = ScaleDpi(80, dpi);
+	int btnUpdW = ScaleDpi(92, dpi);
+	int btnHomeW = ScaleDpi(92, dpi);
+
+	int btnOkX = clientW - margin - btnOkW;
+	int btnUpdX = btnOkX - btnGap - btnUpdW;
+	int btnHomeX = btnUpdX - btnGap - btnHomeW;
+
+	HWND hBtnHome = CreateWindowEx(0, TEXT("BUTTON"), TEXT("项目主页"),
+		WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+		btnHomeX, btnY, btnHomeW, btnH,
+		hDlg, (HMENU)IDC_ABOUT_HOME, ghInstance, NULL);
+	HWND hBtnUpd = CreateWindowEx(0, TEXT("BUTTON"), TEXT("检查更新"),
+		WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+		btnUpdX, btnY, btnUpdW, btnH,
+		hDlg, (HMENU)IDC_ABOUT_UPDATE, ghInstance, NULL);
+	HWND hBtnOk = CreateWindowEx(0, TEXT("BUTTON"), TEXT("确定"),
+		WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+		btnOkX, btnY, btnOkW, btnH,
+		hDlg, (HMENU)IDC_ABOUT_OK, ghInstance, NULL);
+
+	if (hDlgFont)
+	{
+		SendMessage(hTitle, WM_SETFONT, (WPARAM)hDlgFont, TRUE);
+		SendMessage(hDesc, WM_SETFONT, (WPARAM)hDlgFont, TRUE);
+		SendMessage(hFooter, WM_SETFONT, (WPARAM)hDlgFont, TRUE);
+		SendMessage(hBtnHome, WM_SETFONT, (WPARAM)hDlgFont, TRUE);
+		SendMessage(hBtnUpd, WM_SETFONT, (WPARAM)hDlgFont, TRUE);
+		SendMessage(hBtnOk, WM_SETFONT, (WPARAM)hDlgFont, TRUE);
+	}
+
 	ApplyWindowDarkMode(hDlg);
 	ShowWindow(hDlg, SW_SHOW);
 	UpdateWindow(hDlg);
@@ -2312,49 +2538,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 				}
 				break;
 			case IDM_ABOUT:
-				{
-					TCHAR *szTitle = TEXT("关于 " TITLE);
-					TCHAR szHeader[128] = TEXT("");
-					_sntprintf(szHeader, sizeof(szHeader) / sizeof(szHeader[0]), TEXT("%s V%d.%d.%d"), TITLE, gVersion[0], gVersion[1], gVersion[2]);
-					TCHAR *szContent = TEXT("切换深色/浅色模式。\n快捷键：Win+Shift+D");
-					//TCHAR *szExtraInfo = TEXT("...");
-					TCHAR *szFooter = TEXT("基于 <a href=\"https://github.com/danielgjackson/toggle-dark-light/blob/master/LICENSE.txt\">MIT 许可证</a>开源，\u00A9" COPYRIGHT_YEAR " " COPYRIGHT_NAME "。");
-					TASKDIALOG_BUTTON aCustomButtons[] = {
-						{ 1001, L"项目主页\ngithub.com/danielgjackson/toggle-dark-light" },
-						{ 1002, L"检查更新" },
-					};
-					TASKDIALOGCONFIG tdc = {0};
-					tdc.cbSize = sizeof(tdc);
-					tdc.hwndParent = ghWndMain;
-					tdc.dwFlags = TDF_USE_HICON_MAIN | TDF_USE_COMMAND_LINKS | TDF_ENABLE_HYPERLINKS | TDF_EXPANDED_BY_DEFAULT | TDF_EXPAND_FOOTER_AREA | TDF_ALLOW_DIALOG_CANCELLATION;
-					tdc.pButtons = aCustomButtons;
-					tdc.cButtons = sizeof(aCustomButtons) / sizeof(aCustomButtons[0]);
-					tdc.pszWindowTitle = szTitle;
-					tdc.nDefaultButton = IDOK;
-					tdc.hMainIcon = LoadIcon(ghInstance, TEXT("MAINICON"));
-					tdc.pszMainInstruction = szHeader;
-					tdc.pszContent = szContent;
-					//tdc.pszExpandedInformation = szExtraInfo;
-					tdc.pszFooter = szFooter;
-					tdc.pszFooterIcon = TD_INFORMATION_ICON;
-					tdc.dwCommonButtons = TDCBF_OK_BUTTON;
-					tdc.pfCallback = TaskDialogCallback;
-					tdc.lpCallbackData = (LONG_PTR)NULL;	// no context needed
-					int nClickedBtn;
-					HRESULT hr = TaskDialogIndirect(&tdc, &nClickedBtn, NULL, NULL);	// nClickedBtn == IDOK
-					if (SUCCEEDED(hr))
-					{
-						if (nClickedBtn == 1001)
-						{
-							ShellExecute(hwnd, TEXT("open"), TEXT("https://github.com/danielgjackson/toggle-dark-light/#readme"), NULL, NULL, SW_SHOW);
-						}
-						else if (nClickedBtn == 1002)
-						{
-							QueryUpdate();
-						}
-					}
-					TrimProcessMemory();
-				}
+				ShowAboutDialog(hwnd);
 				break;
 			case IDM_EXIT:
 				StartExit();
