@@ -44,10 +44,10 @@ CALL "%VCVARSALL%" %ARCH%
 :BUILD
 SET NOLOGO=/nologo
 ECHO Compiling...
-cl %NOLOGO% -c /EHsc /DUNICODE /D_UNICODE /Tc"toggle.c"
+cl %NOLOGO% -c /EHsc /utf-8 /DUNICODE /D_UNICODE /Tc"toggle.c"
 IF ERRORLEVEL 1 GOTO ERROR
 ECHO Resources...
-rc %NOLOGO% toggle.rc
+rc %NOLOGO% /c 65001 toggle.rc
 IF ERRORLEVEL 1 GOTO ERROR
 ECHO Linking...
 rem /manifest:embed  -- now external .manifest is included in .rc file
