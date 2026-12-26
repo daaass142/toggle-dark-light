@@ -1,45 +1,45 @@
-# Toggle Dark/Light Mode
+# 深色/浅色模式切换（Toggle Dark/Light Mode）
 
-Single click toggle between dark mode and light mode using an icon in the Windows taskbar notification area (system tray).  This may be useful for anyone working under significantly changing background or reflected light levels.
+通过 Windows 任务栏通知区域（系统托盘）图标一键切换深色模式与浅色模式。非常适合在环境光或屏幕反光变化较大的场景下使用。
 
-![Screenshot showing the application icon in the notification area](screenshot.png)
+![显示通知区域应用图标的截图](screenshot.png)
 
-This is an open source ([MIT License](https://github.com/danielgjackson/toggle-dark-light/blob/master/LICENSE.txt)) application, and the project repository is at:
+这是一个开源项目（[MIT 许可证](https://github.com/danielgjackson/toggle-dark-light/blob/master/LICENSE.txt)），仓库地址：
 
 * [github.com/danielgjackson/toggle-dark-light](https://github.com/danielgjackson/toggle-dark-light)
 
 
-## Installation
+## 安装
 
-1. Download the installer `toggle.msi` from:
+1. 从以下地址下载安装包 `toggle.msi`：
 
     * [Releases](https://github.com/danielgjackson/toggle-dark-light/releases/latest)
 
-2. Double-click to run the downloaded installer.  As Windows will not recognize the program, you may need to select *More info* / *Run anyway*.  Follow the prompts to install the application.
+2. 双击运行下载的安装包。由于 Windows 可能无法识别该程序，您可能需要点击*更多信息* / *仍要运行*，然后按提示完成安装。
 
-3. The application will run after installation (by default), and an icon for *Toggle Dark/Light Mode* will appear in the taskbar notification area (system tray).  It might be in the *Taskbar overflow* menu behind the **&#x1431;** symbol (this can be changed in the *Taskbar Settings*).  
-
-
-## Use
-
-1. Left-click the icon to immediately toggle dark/light mode.
-
-2. Use the shortcut key combination <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> to toggle between dark and light mode.
-
-3. Right-click the icon for a menu:
-
-    * *Toggle Dark/Light Mode* - Toggles between dark and light modes (same as left-clicking the icon).
-    * *Auto-Start* - Toggles whether the executable will be automatically run when you log in.
-    * *Save Debug Info* - This will prompt to save a text (`.txt`) file with debugging information.
-    * *About* - Information about the program.
-    * *Exit* - Stops the program and removes the icon. (If *Auto-Start* is enabled, it will start when you log-in again)
+3. 安装完成后程序默认会自动运行，*深色/浅色模式切换*图标将出现在任务栏通知区域（系统托盘）中。它也可能被折叠在 **&#x1431;** 图标后的*任务栏溢出*菜单中（可在*任务栏设置*中调整）。
 
 
-## Advanced Use
+## 使用
 
-You do not need to install the application, but instead just download and run the `toggle.exe` executable directly (i.e. as a *portable app*).
+1. 左键单击图标即可立即切换深色/浅色模式。
 
-The executable takes command-line options and can be used to directly set the mode and optionally exit without remaining as an icon in the taskbar notification area, for example:
+2. 使用快捷键 <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> 切换深色和浅色模式。
+
+3. 右键单击图标打开菜单：
+
+    * *切换深色/浅色模式* - 在深色与浅色模式之间切换（与左键单击相同）。
+    * *开机自启* - 切换是否在登录系统时自动运行本程序。
+    * *保存调试信息* - 提示将调试信息保存为文本（`.txt`）文件。
+    * *关于* - 查看程序相关说明与版本信息。
+    * *退出* - 停止程序并移除托盘图标。（若已启用*开机自启*，下次登录时仍会自动启动。）
+
+
+## 高级用法
+
+您无需安装，也可以直接下载并运行 `toggle.exe`（即作为*便携版应用*使用）。
+
+程序支持命令行参数，可以直接设置模式，并可选择在执行后立即退出而不驻留托盘图标。例如：
 
 * `toggle /TOGGLE /EXIT`
 * `toggle /LIGHT /EXIT`
