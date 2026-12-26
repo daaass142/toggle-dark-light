@@ -69,6 +69,7 @@
 #define IDC_BIND_SAVE		202
 #define IDC_BIND_CLEAR		203
 #define IDC_BIND_CANCEL		204
+#define IDC_BIND_VENDOR_HID	205
 
 typedef enum {
 	BIND_NONE = 0,
@@ -117,6 +118,8 @@ int gVersion[4] = { 0, 0, 0, 0 };
 KeyBinding gKeyBinding = { 0 };
 KeyBinding gPendingBinding = { 0 };
 BOOL gbRecordingKey = FALSE;
+BOOL gbRecordVendorHid = FALSE;
+DWORD gRecordStartTick = 0;
 BOOL gbKeyHeld = FALSE;
 HWND ghWndBindDlg = NULL;
 HWND ghBindStatus = NULL;
@@ -650,7 +653,7 @@ static void FormatHexBytes(const BYTE *data, UINT len, TCHAR *buf, size_t bufLen
 	}
 }
 
-// 录制时临时注册全量输入设备（键盘、鼠标、多媒体键及当前所有 HID 设备）
+// 录制时临时注册输入设备；默认跳过通用鼠标/键盘及未勾选的厂商私有 HID，防止鼠标移动误捕
 static void RegisterRecordingRawInput(HWND hwnd)
 {
 	UnregisterAllRawInput();
@@ -658,40 +661,45 @@ static void RegisterRecordingRawInput(HWND hwnd)
 	RAWINPUTDEVICE list[MAX_REGISTERED_RIDS];
 	UINT count = 0;
 
-	AddUniqueRid(list, &count, 0x01, 0x06, hwnd);	// 键盘
-	AddUniqueRid(list, &count, 0x01, 0x02, hwnd);	// 鼠标
+	AddUniqueRid(list, &count, 0x01, 0x06, hwnd);	// 键盘（含 F13-F24 与扩展键）
+	AddUniqueRid(list, &count, 0x01, 0x02, hwnd);	// 鼠标（仅捕获中键/侧键/右键，忽略移动）
 	AddUniqueRid(list, &count, 0x0C, 0x01, hwnd);	// Consumer Control（多媒体/系统功能键）
 
-	UINT numDevices = 0;
-	if (GetRawInputDeviceList(NULL, &numDevices, sizeof(RAWINPUTDEVICELIST)) == 0 && numDevices > 0)
+	if (gbRecordVendorHid)
 	{
-		PRAWINPUTDEVICELIST pDevices = (PRAWINPUTDEVICELIST)malloc(numDevices * sizeof(RAWINPUTDEVICELIST));
-		if (pDevices)
+		UINT numDevices = 0;
+		if (GetRawInputDeviceList(NULL, &numDevices, sizeof(RAWINPUTDEVICELIST)) == 0 && numDevices > 0)
 		{
-			if (GetRawInputDeviceList(pDevices, &numDevices, sizeof(RAWINPUTDEVICELIST)) != (UINT)-1)
+			PRAWINPUTDEVICELIST pDevices = (PRAWINPUTDEVICELIST)malloc(numDevices * sizeof(RAWINPUTDEVICELIST));
+			if (pDevices)
 			{
-				for (UINT i = 0; i < numDevices; i++)
+				if (GetRawInputDeviceList(pDevices, &numDevices, sizeof(RAWINPUTDEVICELIST)) != (UINT)-1)
 				{
-					if (pDevices[i].dwType != RIM_TYPEHID) continue;
-					RID_DEVICE_INFO info;
-					UINT infoSize = sizeof(info);
-					info.cbSize = sizeof(info);
-					if (GetRawInputDeviceInfo(pDevices[i].hDevice, RIDI_DEVICEINFO, &info, &infoSize) != (UINT)-1)
+					for (UINT i = 0; i < numDevices; i++)
 					{
-						if (gbHasConsole)
+						if (pDevices[i].dwType != RIM_TYPEHID) continue;
+						RID_DEVICE_INFO info;
+						UINT infoSize = sizeof(info);
+						info.cbSize = sizeof(info);
+						if (GetRawInputDeviceInfo(pDevices[i].hDevice, RIDI_DEVICEINFO, &info, &infoSize) != (UINT)-1)
 						{
-							_tprintf(TEXT("RAWINPUT 枚举 HID: UP=0x%02X U=0x%02X VID=%04X PID=%04X\n"),
-								(unsigned int)info.hid.usUsagePage, (unsigned int)info.hid.usUsage,
-								(unsigned int)info.hid.dwVendorId, (unsigned int)info.hid.dwProductId);
-						}
-						if (info.hid.usUsagePage != 0)
-						{
-							AddUniqueRid(list, &count, info.hid.usUsagePage, info.hid.usUsage, hwnd);
+							USHORT up = info.hid.usUsagePage;
+							USHORT u = info.hid.usUsage;
+							if (up == 0) continue;
+							// 跳过通用桌面指针/鼠标/键盘，避免鼠标移动产生重复的 HID 噪音报文
+							if (up == 0x01 && (u == 0x01 || u == 0x02 || u == 0x06)) continue;
+							if (gbHasConsole)
+							{
+								_tprintf(TEXT("RAWINPUT 枚举厂商 HID: UP=0x%02X U=0x%02X VID=%04X PID=%04X\n"),
+									(unsigned int)up, (unsigned int)u,
+									(unsigned int)info.hid.dwVendorId, (unsigned int)info.hid.dwProductId);
+							}
+							AddUniqueRid(list, &count, up, u, hwnd);
 						}
 					}
 				}
+				free(pDevices);
 			}
-			free(pDevices);
 		}
 	}
 
@@ -701,7 +709,7 @@ static void RegisterRecordingRawInput(HWND hwnd)
 		gRegisteredRidCount = count;
 		if (gbHasConsole)
 		{
-			_tprintf(TEXT("RAWINPUT 录制模式已注册 %u 个设备类别。\n"), count);
+			_tprintf(TEXT("RAWINPUT 录制模式已注册 %u 个设备类别（厂商 HID=%d）。\n"), count, gbRecordVendorHid ? 1 : 0);
 		}
 	}
 	else if (count > 0)
@@ -745,6 +753,13 @@ static void HandleRawInput(HWND hwnd, LPARAM lParam)
 
 	if (gbRecordingKey)
 	{
+		// 刚打开录制窗口的 250ms 内忽略残留输入包（避免菜单点击/切换窗口误触）
+		if (GetTickCount() - gRecordStartTick < 250)
+		{
+			if (pBuf != stackBuf) free(pBuf);
+			return;
+		}
+
 		KeyBinding captured = { 0 };
 		BOOL gotValid = FALSE;
 
@@ -917,6 +932,11 @@ static LRESULT CALLBACK BindKeyDlgProc(HWND hwnd, UINT message, WPARAM wParam, L
 		case IDC_BIND_CANCEL:
 			DestroyWindow(hwnd);
 			return 0;
+		case IDC_BIND_VENDOR_HID:
+			gbRecordVendorHid = (IsDlgButtonChecked(hwnd, IDC_BIND_VENDOR_HID) == BST_CHECKED);
+			gRecordStartTick = GetTickCount();
+			RegisterRecordingRawInput(ghWndMain);
+			return 0;
 		}
 		break;
 
@@ -934,12 +954,18 @@ static LRESULT CALLBACK BindKeyDlgProc(HWND hwnd, UINT message, WPARAM wParam, L
 
 	case WM_DESTROY:
 		gbRecordingKey = FALSE;
+		gbRecordVendorHid = FALSE;
 		ghWndBindDlg = NULL;
 		ghBindStatus = NULL;
 		RegisterActiveRawInput(ghWndMain);
 		return 0;
 	}
 	return DefWindowProc(hwnd, message, wParam, lParam);
+}
+
+static int ScaleDpi(int value, int dpi)
+{
+	return MulDiv(value, dpi, 96);
 }
 
 static void ShowBindKeyDialog(HWND hwndParent)
@@ -964,57 +990,96 @@ static void ShowBindKeyDialog(HWND hwndParent)
 		sRegistered = TRUE;
 	}
 
-	int dlgW = 420;
-	int dlgH = 190;
-	int posX = (GetSystemMetrics(SM_CXSCREEN) - dlgW) / 2;
-	int posY = (GetSystemMetrics(SM_CYSCREEN) - dlgH) / 2;
+	// 读取屏幕 DPI，按比例计算客户区与控件尺寸，避免高分屏裁切或错位
+	HDC hdcScreen = GetDC(NULL);
+	int dpi = hdcScreen ? GetDeviceCaps(hdcScreen, LOGPIXELSY) : 96;
+	if (hdcScreen) ReleaseDC(NULL, hdcScreen);
+	if (dpi <= 0) dpi = 96;
 
+	DWORD dwStyle = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+	DWORD dwExStyle = WS_EX_TOPMOST | WS_EX_DLGMODALFRAME;
+
+	int clientW = ScaleDpi(460, dpi);
+	int clientH = ScaleDpi(190, dpi);
+	RECT rcWin = { 0, 0, clientW, clientH };
+	AdjustWindowRectEx(&rcWin, dwStyle, FALSE, dwExStyle);
+	int winW = rcWin.right - rcWin.left;
+	int winH = rcWin.bottom - rcWin.top;
+
+	RECT rcWork = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+	SystemParametersInfo(SPI_GETWORKAREA, 0, &rcWork, 0);
+	int posX = rcWork.left + ((rcWork.right - rcWork.left) - winW) / 2;
+	int posY = rcWork.top + ((rcWork.bottom - rcWork.top) - winH) / 2;
+
+	// 先不加 WS_VISIBLE，等所有控件创建、字体设置与布局完成后再统一显示
 	HWND hDlg = CreateWindowEx(
-		WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
+		dwExStyle,
 		BIND_DLG_CLASS,
 		TEXT("绑定自定义按键"),
-		WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-		posX, posY, dlgW, dlgH,
+		dwStyle,
+		posX, posY, winW, winH,
 		hwndParent, NULL, ghInstance, NULL);
 	if (!hDlg) return;
 
 	ghWndBindDlg = hDlg;
 	gPendingBinding = gKeyBinding;
+	gbRecordVendorHid = FALSE;
+
+	int margin = ScaleDpi(20, dpi);
+	int btnGap = ScaleDpi(10, dpi);
+	int btnH = ScaleDpi(32, dpi);
+	int btnSaveW = ScaleDpi(84, dpi);
+	int btnClearW = ScaleDpi(96, dpi);
+	int btnCancelW = ScaleDpi(84, dpi);
+	int btnY = clientH - margin - btnH;
 
 	TCHAR currentText[192] = TEXT("");
 	TCHAR statusText[256] = TEXT("");
 	FormatKeyBinding(&gKeyBinding, currentText, sizeof(currentText) / sizeof(currentText[0]));
 	_sntprintf(statusText, sizeof(statusText) / sizeof(statusText[0]),
-		TEXT("请按下任意键（键盘 / 鼠标侧键 / 宏键 / 厂商键）…\r\n当前：%s"), currentText);
+		TEXT("请按下任意键（键盘 / 鼠标侧键 / 多媒体键）…\r\n当前：%s"), currentText);
 
 	ghBindStatus = CreateWindowEx(0, TEXT("STATIC"), statusText,
 		WS_CHILD | WS_VISIBLE | SS_LEFT,
-		18, 18, dlgW - 44, 68,
+		margin, ScaleDpi(18, dpi), clientW - margin * 2, ScaleDpi(64, dpi),
 		hDlg, (HMENU)IDC_BIND_STATUS, ghInstance, NULL);
+
+	HWND hChkVendor = CreateWindowEx(0, TEXT("BUTTON"), TEXT("监听厂商原始 HID 设备（仅用于未映射的特殊宏键）"),
+		WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+		margin, ScaleDpi(92, dpi), clientW - margin * 2, ScaleDpi(24, dpi),
+		hDlg, (HMENU)IDC_BIND_VENDOR_HID, ghInstance, NULL);
+
+	int btnCancelX = clientW - margin - btnCancelW;
+	int btnClearX = btnCancelX - btnGap - btnClearW;
+	int btnSaveX = btnClearX - btnGap - btnSaveW;
 
 	HWND hBtnSave = CreateWindowEx(0, TEXT("BUTTON"), TEXT("保存"),
 		WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-		dlgW - 300, 108, 80, 30,
+		btnSaveX, btnY, btnSaveW, btnH,
 		hDlg, (HMENU)IDC_BIND_SAVE, ghInstance, NULL);
 	HWND hBtnClear = CreateWindowEx(0, TEXT("BUTTON"), TEXT("清除绑定"),
 		WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-		dlgW - 210, 108, 92, 30,
+		btnClearX, btnY, btnClearW, btnH,
 		hDlg, (HMENU)IDC_BIND_CLEAR, ghInstance, NULL);
 	HWND hBtnCancel = CreateWindowEx(0, TEXT("BUTTON"), TEXT("取消"),
 		WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-		dlgW - 108, 108, 80, 30,
+		btnCancelX, btnY, btnCancelW, btnH,
 		hDlg, (HMENU)IDC_BIND_CANCEL, ghInstance, NULL);
 
 	if (hDlgFont)
 	{
 		SendMessage(ghBindStatus, WM_SETFONT, (WPARAM)hDlgFont, TRUE);
+		SendMessage(hChkVendor, WM_SETFONT, (WPARAM)hDlgFont, TRUE);
 		SendMessage(hBtnSave, WM_SETFONT, (WPARAM)hDlgFont, TRUE);
 		SendMessage(hBtnClear, WM_SETFONT, (WPARAM)hDlgFont, TRUE);
 		SendMessage(hBtnCancel, WM_SETFONT, (WPARAM)hDlgFont, TRUE);
 	}
 
+	gRecordStartTick = GetTickCount();
 	gbRecordingKey = TRUE;
 	RegisterRecordingRawInput(ghWndMain);
+	ShowWindow(hDlg, SW_SHOW);
+	UpdateWindow(hDlg);
 	SetForegroundWindow(hDlg);
 }
 
