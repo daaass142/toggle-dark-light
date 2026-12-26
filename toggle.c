@@ -2,6 +2,7 @@
 // Dan Jackson, 2021-2024.
 
 #define _WIN32_WINNT 0x0601
+#define COBJMACROS
 #define _CRT_SECURE_NO_WARNINGS  // TODO: Use more secure versions
 #include <windows.h>
 #include <tchar.h>
@@ -20,26 +21,24 @@
 // commctrl v6 for LoadIconMetric()
 #include <commctrl.h>
 
-// Notify icons
+// Notify icons & modern IFileSaveDialog
 #include <shellapi.h>
+#include <shobjidl.h>
 
 // Internet (update check)
 #include <WinInet.h>
 
 // MSC-Specific Pragmas
 #ifdef _MSC_VER
-// Moved to external .manifest file linked through .rc file
-//#pragma comment(linker,"/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #pragma comment(lib, "comctl32.lib") 	// InitCommonControlsEx(), LoadIconMetric()
-#pragma comment(lib, "shell32.lib")  	// Shell_NotifyIcon()
+#pragma comment(lib, "shell32.lib")  	// Shell_NotifyIcon(), SHCreateItemFromParsingName()
 #pragma comment(lib, "advapi32.lib") 	// RegOpenKeyEx(), RegSetValueEx(), RegGetValue(), RegDeleteValue(), RegCloseKey()
-#pragma comment(lib, "Comdlg32.lib") 	// GetSaveFileName()
 #pragma comment(lib, "Version.lib")		// GetFileVersionInfoSize(), GetFileVersionInfo(), VerQueryValue()
 #pragma comment(lib, "gdi32.lib")		// CreateFontIndirect()
 #pragma comment(lib, "User32.lib")		// Windows
-#pragma comment(lib, "ole32.lib")		// CoInitialize(), etc.
-#pragma comment (lib, "wininet.lib")	// WinInet functions: InternetOpenW / InternetConnectW / HttpOpenRequestW / HttpSendRequestW / InternetReadFile / InternetCloseHandle
-// #pragma comment(lib, "psapi.lib")		// GetModuleFileName() // -lpsapi
+#pragma comment(lib, "ole32.lib")		// CoInitialize(), CoCreateInstance(), etc.
+#pragma comment(lib, "uuid.lib")		// CLSID_FileSaveDialog, IID_IFileSaveDialog
+#pragma comment(lib, "wininet.lib")		// WinInet functions
 #endif
 
 // Defines
@@ -66,6 +65,7 @@
 #define BIND_REG_VALUE		TEXT("CustomKeyBinding")
 #define BIND_DLG_CLASS		TEXT("ToggleBindKeyDlg")
 #define ABOUT_DLG_CLASS		TEXT("ToggleAboutDlg")
+#define MSGBOX_DLG_CLASS	TEXT("ToggleModernMsgDlg")
 #define IDC_BIND_STATUS		201
 #define IDC_BIND_SAVE		202
 #define IDC_BIND_CLEAR		203
@@ -414,6 +414,8 @@ take online version as `[0].tag_name`.  If successfully parsed online version, i
 (from registry) and different to current software version information then prompt user with new version number and to 
 visit releases page, and store as "last prompted version".
 */
+static int ShowModernMessageDialog(HWND hwndParent, const TCHAR *title, const TCHAR *message, BOOL showCancel);
+
 // (From About dialog) Immediately check the online version, and prompt the user as necessary.
 void QueryUpdate()
 {
@@ -427,11 +429,11 @@ void QueryUpdate()
 
 	if (updatedVersion != NULL && updatedVersion[0] == '\0')
 	{
-		MessageBox(NULL, TEXT("您使用的已是最新版本。"), TEXT("检查更新"), MB_OK | MB_ICONINFORMATION);
+		ShowModernMessageDialog(ghWndAboutDlg ? ghWndAboutDlg : ghWndMain, TEXT("检查更新"), TEXT("您使用的已是最新版本。"), FALSE);
 	}
 	else if (updatedVersion == NULL)
 	{
-		int result = MessageBox(NULL, TEXT("无法检查更新，是否访问发布页面？"), TEXT("检查更新"), MB_OKCANCEL | MB_ICONERROR);
+		int result = ShowModernMessageDialog(ghWndAboutDlg ? ghWndAboutDlg : ghWndMain, TEXT("检查更新"), TEXT("无法检查更新，是否访问发布页面？"), TRUE);
 		if (result == IDOK)
 		{
 			ShellExecute(ghWndMain, TEXT("open"), RELEASES_URL, NULL, NULL, SW_SHOW);
@@ -440,8 +442,8 @@ void QueryUpdate()
 	else
 	{
 		TCHAR szMessage[256] = TEXT("");
-		_sntprintf(szMessage, sizeof(szMessage) / sizeof(szMessage[0]), TEXT("当前版本为 %S，发现新版本：%S\n是否访问发布页面？"), currentVersion, updatedVersion);
-		int result = MessageBox(NULL, szMessage, TEXT("检查更新"), MB_OKCANCEL | MB_ICONINFORMATION);
+		_sntprintf(szMessage, sizeof(szMessage) / sizeof(szMessage[0]), TEXT("当前版本为 %S，发现新版本：%S\r\n是否访问发布页面？"), currentVersion, updatedVersion);
+		int result = ShowModernMessageDialog(ghWndAboutDlg ? ghWndAboutDlg : ghWndMain, TEXT("检查更新"), szMessage, TRUE);
 		if (result == IDOK)
 		{
 			ShellExecute(ghWndMain, TEXT("open"), RELEASES_URL, NULL, NULL, SW_SHOW);
@@ -1769,6 +1771,210 @@ static void ShowAboutDialog(HWND hwndParent)
 	SetForegroundWindow(hDlg);
 }
 
+typedef struct {
+	int result;
+	BOOL done;
+} ModernMsgState;
+
+static LRESULT CALLBACK ModernMsgDlgProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+	ModernMsgState *state = (ModernMsgState *)GetWindowLongPtr(hwnd, GWLP_USERDATA);
+	switch (message)
+	{
+	case WM_NCCREATE:
+		{
+			CREATESTRUCT *cs = (CREATESTRUCT *)lParam;
+			SetWindowLongPtr(hwnd, GWLP_USERDATA, (LONG_PTR)cs->lpCreateParams);
+		}
+		return TRUE;
+
+	case WM_COMMAND:
+		if (LOWORD(wParam) == IDOK || LOWORD(wParam) == IDCANCEL)
+		{
+			if (state)
+			{
+				state->result = LOWORD(wParam);
+				state->done = TRUE;
+			}
+			DestroyWindow(hwnd);
+			return 0;
+		}
+		break;
+
+	case WM_SETTINGCHANGE:
+		if (lParam != 0 && _tcscmp((const TCHAR *)lParam, TEXT("ImmersiveColorSet")) == 0)
+		{
+			ApplyWindowDarkMode(hwnd);
+			InvalidateRect(hwnd, NULL, TRUE);
+		}
+		return 0;
+
+	case WM_ERASEBKGND:
+		if (IsLight() == 0)
+		{
+			RECT rc;
+			GetClientRect(hwnd, &rc);
+			FillRect((HDC)wParam, &rc, GetDarkBgBrush());
+			return 1;
+		}
+		break;
+
+	case WM_CTLCOLORDLG:
+		if (IsLight() == 0) return (INT_PTR)GetDarkBgBrush();
+		break;
+
+	case WM_CTLCOLORSTATIC:
+	case WM_CTLCOLORBTN:
+		if (IsLight() == 0)
+		{
+			HDC hdc = (HDC)wParam;
+			SetTextColor(hdc, RGB(240, 240, 240));
+			SetBkColor(hdc, RGB(32, 32, 32));
+			return (INT_PTR)GetDarkBgBrush();
+		}
+		break;
+
+	case WM_KEYDOWN:
+		if (wParam == VK_ESCAPE)
+		{
+			if (state)
+			{
+				state->result = IDCANCEL;
+				state->done = TRUE;
+			}
+			DestroyWindow(hwnd);
+			return 0;
+		}
+		break;
+
+	case WM_CLOSE:
+		if (state)
+		{
+			state->result = IDCANCEL;
+			state->done = TRUE;
+		}
+		DestroyWindow(hwnd);
+		return 0;
+	}
+	return DefWindowProc(hwnd, message, wParam, lParam);
+}
+
+static int ShowModernMessageDialog(HWND hwndParent, const TCHAR *title, const TCHAR *message, BOOL showCancel)
+{
+	static BOOL sRegistered = FALSE;
+	if (!sRegistered)
+	{
+		WNDCLASSEX wc = { sizeof(wc) };
+		wc.lpfnWndProc = ModernMsgDlgProc;
+		wc.hInstance = ghInstance;
+		wc.hIcon = LoadIcon(ghInstance, TEXT("MAINICON"));
+		wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+		wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+		wc.lpszClassName = MSGBOX_DLG_CLASS;
+		RegisterClassEx(&wc);
+		sRegistered = TRUE;
+	}
+
+	HDC hdcScreen = GetDC(NULL);
+	int dpi = hdcScreen ? GetDeviceCaps(hdcScreen, LOGPIXELSY) : 96;
+	if (hdcScreen) ReleaseDC(NULL, hdcScreen);
+	if (dpi <= 0) dpi = 96;
+
+	DWORD dwStyle = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+	DWORD dwExStyle = WS_EX_TOPMOST | WS_EX_DLGMODALFRAME;
+
+	int clientW = ScaleDpi(380, dpi);
+	int clientH = ScaleDpi(140, dpi);
+	RECT rcWin = { 0, 0, clientW, clientH };
+	AdjustWindowRectEx(&rcWin, dwStyle, FALSE, dwExStyle);
+	int winW = rcWin.right - rcWin.left;
+	int winH = rcWin.bottom - rcWin.top;
+
+	RECT rcWork = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+	SystemParametersInfo(SPI_GETWORKAREA, 0, &rcWork, 0);
+	int posX = rcWork.left + ((rcWork.right - rcWork.left) - winW) / 2;
+	int posY = rcWork.top + ((rcWork.bottom - rcWork.top) - winH) / 2;
+
+	ModernMsgState state = { IDCANCEL, FALSE };
+	HWND hDlg = CreateWindowEx(
+		dwExStyle,
+		MSGBOX_DLG_CLASS,
+		title ? title : TITLE,
+		dwStyle,
+		posX, posY, winW, winH,
+		hwndParent, NULL, ghInstance, &state);
+	if (!hDlg) return IDCANCEL;
+
+	int margin = ScaleDpi(20, dpi);
+	int btnW = ScaleDpi(80, dpi);
+	int btnH = ScaleDpi(30, dpi);
+	int btnGap = ScaleDpi(10, dpi);
+	int btnY = clientH - margin - btnH;
+
+	HWND hText = CreateWindowEx(0, TEXT("STATIC"), message ? message : TEXT(""),
+		WS_CHILD | WS_VISIBLE | SS_LEFT,
+		margin, margin, clientW - margin * 2, ScaleDpi(60, dpi),
+		hDlg, NULL, ghInstance, NULL);
+
+	HWND hBtnOk = NULL;
+	HWND hBtnCancel = NULL;
+	if (showCancel)
+	{
+		hBtnCancel = CreateWindowEx(0, TEXT("BUTTON"), TEXT("取消"),
+			WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+			clientW - margin - btnW, btnY, btnW, btnH,
+			hDlg, (HMENU)IDCANCEL, ghInstance, NULL);
+		hBtnOk = CreateWindowEx(0, TEXT("BUTTON"), TEXT("确定"),
+			WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+			clientW - margin - btnW * 2 - btnGap, btnY, btnW, btnH,
+			hDlg, (HMENU)IDOK, ghInstance, NULL);
+	}
+	else
+	{
+		hBtnOk = CreateWindowEx(0, TEXT("BUTTON"), TEXT("确定"),
+			WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+			clientW - margin - btnW, btnY, btnW, btnH,
+			hDlg, (HMENU)IDOK, ghInstance, NULL);
+	}
+
+	if (hDlgFont)
+	{
+		SendMessage(hText, WM_SETFONT, (WPARAM)hDlgFont, TRUE);
+		if (hBtnOk) SendMessage(hBtnOk, WM_SETFONT, (WPARAM)hDlgFont, TRUE);
+		if (hBtnCancel) SendMessage(hBtnCancel, WM_SETFONT, (WPARAM)hDlgFont, TRUE);
+	}
+
+	BOOL disabledParent = FALSE;
+	if (hwndParent && IsWindow(hwndParent) && hwndParent != ghWndMain)
+	{
+		EnableWindow(hwndParent, FALSE);
+		disabledParent = TRUE;
+	}
+
+	ApplyWindowDarkMode(hDlg);
+	ShowWindow(hDlg, SW_SHOW);
+	UpdateWindow(hDlg);
+	SetForegroundWindow(hDlg);
+
+	MSG msg;
+	while (!state.done && GetMessage(&msg, NULL, 0, 0) > 0)
+	{
+		if (!IsDialogMessage(hDlg, &msg))
+		{
+			TranslateMessage(&msg);
+			DispatchMessage(&msg);
+		}
+	}
+
+	if (disabledParent)
+	{
+		EnableWindow(hwndParent, TRUE);
+		SetForegroundWindow(hwndParent);
+	}
+	if (!ghWndAboutDlg && !ghWndBindDlg) ReleaseDarkBgBrush();
+	return state.result;
+}
+
 void ShowContextMenu(HWND hwnd, POINT pt)
 {
 	UINT autoStartFlags;
@@ -1838,56 +2044,10 @@ BOOL HasExistingInstance(void)
 }
 
 HFONT hDlgFont = NULL;
-bool windowOpen = false;
-
-void PositionWindow(int x, int y)
-{
-	RECT rect = {0};
-	GetWindowRect(ghWndMain, &rect);
-	SIZE windowSize;
-	windowSize.cx = rect.right - rect.left;
-	windowSize.cy = rect.bottom - rect.top;
-
-	// Fallback to (0,0)
-	RECT rectSpace = {0};
-
-	// Prefer desktop window
-	GetWindowRect(GetDesktopWindow(), &rectSpace);
-
-	// Prefer the work area
-	SystemParametersInfo(SPI_GETWORKAREA, 0, &rectSpace, 0);
-
-	// Default to the lower-right corner
-	rect.left = 0;
-	rect.top = 0;
-	if (rectSpace.right - rectSpace.left > 0) rect.left = rectSpace.right - windowSize.cx;
-	if (rectSpace.bottom - rectSpace.top > 0) rect.top = rectSpace.bottom - windowSize.cy;
-	rect.top = rectSpace.bottom - windowSize.cy;
-	rect.right = rect.left + windowSize.cx;
-	rect.bottom = rect.top + windowSize.cy;
-
-	// Prefer a calculated position
-	POINT anchorPoint;
-	anchorPoint.x = x;
-	anchorPoint.y = y;
-	CalculatePopupWindowPosition(&anchorPoint, &windowSize, TPM_CENTERALIGN | TPM_BOTTOMALIGN | TPM_VERTICAL | TPM_WORKAREA, NULL, &rect);
-
-	AdjustWindowRect(&rect, GetWindowLong(ghWndMain, GWL_STYLE), FALSE);
-	SetWindowPos(ghWndMain, 0, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, SWP_NOZORDER | SWP_NOACTIVATE);
-}
-
-void OpenWindow(int x, int y)
-{
-	// PositionWindow(x, y);
-	// ShowWindow(ghWndMain, SW_SHOW);
-	// SetForegroundWindow(ghWndMain);
-	// windowOpen = true;
-}
 
 void HideWindow(void)
 {
 	ShowWindow(ghWndMain, SW_HIDE);
-	windowOpen = false;
 }
 
 void StartExit(void)
@@ -2409,14 +2569,68 @@ void DumpDebug(FILE *file)
 	}
 }
 
-// Open hyperlink from TaskDialog
-HRESULT CALLBACK TaskDialogCallback(HWND hwnd, UINT uNotification, WPARAM wParam, LPARAM lParam, LONG_PTR dwRefData)
+// 使用现代 COM IFileSaveDialog 保存调试信息（替代 Win95 风格的 GetSaveFileName）
+static void ShowModernSaveDebugDialog(HWND hwnd)
 {
-	if (uNotification == TDN_HYPERLINK_CLICKED)
+	TCHAR szFileName[MAX_PATH] = TEXT("");
+	time_t now;
+	time(&now);
+	struct tm *local = localtime(&now);
+	_sntprintf(szFileName, sizeof(szFileName) / sizeof(szFileName[0]),
+		TEXT("" TITLE_SAFE "_%04d-%02d-%02d_%02d-%02d-%02d.txt"),
+		local->tm_year + 1900, local->tm_mon + 1, local->tm_mday,
+		local->tm_hour, local->tm_min, local->tm_sec);
+
+	IFileSaveDialog *pDialog = NULL;
+	HRESULT hr = CoCreateInstance(&CLSID_FileSaveDialog, NULL, CLSCTX_ALL, &IID_IFileSaveDialog, (void **)&pDialog);
+	if (FAILED(hr) || !pDialog) return;
+
+	COMDLG_FILTERSPEC filters[] = {
+		{ L"文本文件 (*.txt)", L"*.txt" },
+		{ L"所有文件 (*.*)", L"*.*" },
+	};
+	DWORD dwOptions = 0;
+	IFileSaveDialog_GetOptions(pDialog, &dwOptions);
+	IFileSaveDialog_SetOptions(pDialog, dwOptions | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST);
+	IFileSaveDialog_SetFileTypes(pDialog, 2, filters);
+	IFileSaveDialog_SetDefaultExtension(pDialog, L"txt");
+	IFileSaveDialog_SetFileName(pDialog, szFileName);
+	IFileSaveDialog_SetTitle(pDialog, TITLE);
+
+	TCHAR szTempDir[MAX_PATH] = TEXT("");
+	DWORD tempLen = GetTempPath(MAX_PATH, szTempDir);
+	if (tempLen > 0 && tempLen < MAX_PATH)
 	{
-		ShellExecute(hwnd, TEXT("open"), (TCHAR *)lParam, NULL, NULL, SW_SHOW);
+		IShellItem *pFolder = NULL;
+		if (SUCCEEDED(SHCreateItemFromParsingName(szTempDir, NULL, &IID_IShellItem, (void **)&pFolder)) && pFolder)
+		{
+			IFileSaveDialog_SetDefaultFolder(pDialog, pFolder);
+			IShellItem_Release(pFolder);
+		}
 	}
-	return 0;
+
+	hr = IFileSaveDialog_Show(pDialog, hwnd);
+	if (SUCCEEDED(hr))
+	{
+		IShellItem *pItem = NULL;
+		if (SUCCEEDED(IFileSaveDialog_GetResult(pDialog, &pItem)) && pItem)
+		{
+			PWSTR pszPath = NULL;
+			if (SUCCEEDED(IShellItem_GetDisplayName(pItem, SIGDN_FILESYSPATH, &pszPath)) && pszPath)
+			{
+				FILE *file = _tfopen(pszPath, TEXT("w"));
+				if (file)
+				{
+					DumpDebug(file);
+					fclose(file);
+					ShellExecute(NULL, TEXT("open"), pszPath, NULL, NULL, SW_SHOW);
+				}
+				CoTaskMemFree(pszPath);
+			}
+			IShellItem_Release(pItem);
+		}
+	}
+	IFileSaveDialog_Release(pDialog);
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
@@ -2428,30 +2642,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 		break;
 
 	case WM_ACTIVATE:
-		{
-			if (wParam == WA_INACTIVE)
-			{
-				HideWindow();
-			}
-		}
+		if (wParam == WA_INACTIVE) HideWindow();
 		break;
-
-	// Handled pre-translate message
-	// case WM_KEYDOWN:
-	// 	if (wParam == VK_ESCAPE)
-	// 	{
-	// 		HideWindow();
-	// 	}
-	// 	break;		
-
-	case WM_CTLCOLORSTATIC:
-	{
-		//HDC hdcStatic = (HDC)wParam;
-		//SetTextColor(hdcStatic, RGB(255,255,255));
-		//SetBkColor(hdcStatic, RGB(0,0,0));
-		return (INT_PTR)GetSysColorBrush(COLOR_WINDOW); // CreateSolidBrush(RGB(0,0,0));
-	}
-	break;
 
 	case WM_INPUT:
 		HandleRawInput(hwnd, lParam);
@@ -2501,41 +2693,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 				}
 				break;
 			case IDM_DEBUG:
-				{
-					// Initial filename from local date/time
-					TCHAR szFileName[MAX_PATH] = TEXT("");
-					time_t now;
-					time(&now);
-					struct tm *local = localtime(&now);
-					_sntprintf(szFileName, sizeof(szFileName) / sizeof(szFileName[0]), TEXT("" TITLE_SAFE "_%04d-%02d-%02d_%02d-%02d-%02d.txt"), local->tm_year + 1900, local->tm_mon + 1, local->tm_mday, local->tm_hour, local->tm_min, local->tm_sec);
-
-					OPENFILENAME openFilename = {0};
-					openFilename.lStructSize = sizeof(openFilename);
-					openFilename.hwndOwner = hwnd;
-					openFilename.lpstrFilter = TEXT("文本文件 (*.txt)\0*.txt\0所有文件 (*.*)\0*.*\0");
-					openFilename.lpstrFile = szFileName;
-					openFilename.nMaxFile = sizeof(szFileName) / sizeof(*szFileName);
-					openFilename.Flags = OFN_SHOWHELP | OFN_OVERWRITEPROMPT;
-					openFilename.lpstrDefExt = (LPCWSTR)L"txt";
-					openFilename.lpstrTitle = TITLE;
-
-					// Write file to temp folder
-					TCHAR szInitialDir[MAX_PATH] = TEXT("");
-					GetTempPath(sizeof(szInitialDir), szInitialDir);
-					openFilename.lpstrInitialDir = szInitialDir[0] ? szInitialDir : NULL;
-
-					if (GetSaveFileName(&openFilename))
-					{
-						FILE *file = _tfopen(openFilename.lpstrFile, TEXT("w"));
-						if (file)
-						{
-							DumpDebug(file);
-							fclose(file);
-							ShellExecute(NULL, TEXT("open"), openFilename.lpstrFile, NULL, NULL, SW_SHOW);
-						}
-					}
-					TrimProcessMemory();
-				}
+				ShowModernSaveDebugDialog(hwnd);
+				TrimProcessMemory();
 				break;
 			case IDM_ABOUT:
 				ShowAboutDialog(hwnd);
