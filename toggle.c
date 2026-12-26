@@ -741,53 +741,23 @@ static BOOL WriteIniUInt(const TCHAR *iniPath, const TCHAR *section, const TCHAR
 	return WritePrivateProfileString(section, key, buf, iniPath);
 }
 
-static BOOL SaveColorPrevalenceToConfig(DWORD value)
+static void SanitizeThemeSnapshot(BOOL isLightSide, ThemeSnapshot *snap)
 {
-	TCHAR iniPath[MAX_PATH] = TEXT("");
-	if (GetConfigIniPath(iniPath, sizeof(iniPath) / sizeof(iniPath[0])))
+	if (!snap) return;
+	// 铁律 1：浅色侧应用必为 1，深色侧应用必为 0，杜绝两份快照撞车导致按键失效
+	snap->appsLight = isLightSide ? 1U : 0U;
+	snap->systemLight = snap->systemLight ? 1U : 0U;
+	snap->colorPrevalence = snap->colorPrevalence ? 1U : 0U;
+	// 铁律 2：深色侧任务栏必须为 0，防止浅色状态污染深色快照
+	if (!isLightSide)
 	{
-		if (WriteIniUInt(iniPath, TEXT("Theme"), TEXT("SavedColorPrevalence"), (unsigned int)value))
-		{
-			return TRUE;
-		}
+		snap->systemLight = 0U;
 	}
-	if (!gbPortable)
+	// 铁律 3：Windows 10/11 浅色任务栏不支持显示主题色，强制置 0，杜绝把浅色当成主题色
+	if (snap->systemLight == 1U)
 	{
-		HKEY hAppKey = NULL;
-		if (RegCreateKeyEx(HKEY_CURRENT_USER, TEXT("SOFTWARE\\danielgjackson\\" TITLE_SAFE), 0, NULL, 0, KEY_SET_VALUE, NULL, &hAppKey, NULL) == ERROR_SUCCESS)
-		{
-			RegSetValueEx(hAppKey, TEXT("SavedColorPrevalence"), 0, REG_DWORD, (const BYTE *)&value, sizeof(value));
-			RegCloseKey(hAppKey);
-			return TRUE;
-		}
+		snap->colorPrevalence = 0U;
 	}
-	return FALSE;
-}
-
-static BOOL LoadColorPrevalenceFromConfig(DWORD *outValue)
-{
-	if (!outValue) return FALSE;
-	TCHAR iniPath[MAX_PATH] = TEXT("");
-	if (GetConfigIniPath(iniPath, sizeof(iniPath) / sizeof(iniPath[0])))
-	{
-		int val = GetPrivateProfileInt(TEXT("Theme"), TEXT("SavedColorPrevalence"), -1, iniPath);
-		if (val == 0 || val == 1)
-		{
-			*outValue = (DWORD)val;
-			return TRUE;
-		}
-	}
-	if (!gbPortable)
-	{
-		DWORD saved = 0;
-		DWORD cbSaved = sizeof(saved);
-		if (RegGetValue(HKEY_CURRENT_USER, TEXT("SOFTWARE\\danielgjackson\\" TITLE_SAFE), TEXT("SavedColorPrevalence"), RRF_RT_REG_DWORD, NULL, &saved, &cbSaved) == ERROR_SUCCESS)
-		{
-			*outValue = saved;
-			return TRUE;
-		}
-	}
-	return FALSE;
 }
 
 static void LoadThemeSnapshots(void)
@@ -798,6 +768,24 @@ static void LoadThemeSnapshots(void)
 	TCHAR iniPath[MAX_PATH] = TEXT("");
 	if (GetConfigIniPath(iniPath, sizeof(iniPath) / sizeof(iniPath[0])))
 	{
+		// 升级版本号：自动作废旧版本可能已污染的脏快照
+		int themeVer = GetPrivateProfileInt(TEXT("Theme"), TEXT("ThemeVersion"), 0, iniPath);
+		if (themeVer != 2)
+		{
+			gLightSnapshot.valid = FALSE;
+			gLightSnapshot.systemLight = 1;
+			gLightSnapshot.appsLight = 1;
+			gLightSnapshot.colorPrevalence = 0;
+
+			gDarkSnapshot.valid = FALSE;
+			gDarkSnapshot.systemLight = 0;
+			gDarkSnapshot.appsLight = 0;
+			gDarkSnapshot.colorPrevalence = 0;
+
+			WriteIniUInt(iniPath, TEXT("Theme"), TEXT("ThemeVersion"), 2);
+			return;
+		}
+
 		int lSys = GetPrivateProfileInt(TEXT("Theme"), TEXT("LightSystem"), -1, iniPath);
 		int lApps = GetPrivateProfileInt(TEXT("Theme"), TEXT("LightApps"), -1, iniPath);
 		int lPrev = GetPrivateProfileInt(TEXT("Theme"), TEXT("LightColorPrevalence"), -1, iniPath);
@@ -807,6 +795,7 @@ static void LoadThemeSnapshots(void)
 			gLightSnapshot.systemLight = (DWORD)lSys;
 			gLightSnapshot.appsLight = (DWORD)lApps;
 			gLightSnapshot.colorPrevalence = (DWORD)lPrev;
+			SanitizeThemeSnapshot(TRUE, &gLightSnapshot);
 		}
 
 		int dSys = GetPrivateProfileInt(TEXT("Theme"), TEXT("DarkSystem"), -1, iniPath);
@@ -818,19 +807,7 @@ static void LoadThemeSnapshots(void)
 			gDarkSnapshot.systemLight = (DWORD)dSys;
 			gDarkSnapshot.appsLight = (DWORD)dApps;
 			gDarkSnapshot.colorPrevalence = (DWORD)dPrev;
-		}
-	}
-
-	// 兼容旧版只保存了 SavedColorPrevalence 的配置
-	if (!gDarkSnapshot.valid)
-	{
-		DWORD savedPrev = 0;
-		if (LoadColorPrevalenceFromConfig(&savedPrev))
-		{
-			gDarkSnapshot.valid = TRUE;
-			gDarkSnapshot.systemLight = 0;
-			gDarkSnapshot.appsLight = 0;
-			gDarkSnapshot.colorPrevalence = savedPrev;
+			SanitizeThemeSnapshot(FALSE, &gDarkSnapshot);
 		}
 	}
 }
@@ -841,17 +818,21 @@ static void SaveThemeSnapshot(BOOL isLightSide, const ThemeSnapshot *snap)
 	TCHAR iniPath[MAX_PATH] = TEXT("");
 	if (!GetConfigIniPath(iniPath, sizeof(iniPath) / sizeof(iniPath[0]))) return;
 
+	ThemeSnapshot clean = *snap;
+	SanitizeThemeSnapshot(isLightSide, &clean);
+	WriteIniUInt(iniPath, TEXT("Theme"), TEXT("ThemeVersion"), 2);
+
 	if (isLightSide)
 	{
-		WriteIniUInt(iniPath, TEXT("Theme"), TEXT("LightSystem"), (unsigned int)snap->systemLight);
-		WriteIniUInt(iniPath, TEXT("Theme"), TEXT("LightApps"), (unsigned int)snap->appsLight);
-		WriteIniUInt(iniPath, TEXT("Theme"), TEXT("LightColorPrevalence"), (unsigned int)snap->colorPrevalence);
+		WriteIniUInt(iniPath, TEXT("Theme"), TEXT("LightSystem"), (unsigned int)clean.systemLight);
+		WriteIniUInt(iniPath, TEXT("Theme"), TEXT("LightApps"), (unsigned int)clean.appsLight);
+		WriteIniUInt(iniPath, TEXT("Theme"), TEXT("LightColorPrevalence"), (unsigned int)clean.colorPrevalence);
 	}
 	else
 	{
-		WriteIniUInt(iniPath, TEXT("Theme"), TEXT("DarkSystem"), (unsigned int)snap->systemLight);
-		WriteIniUInt(iniPath, TEXT("Theme"), TEXT("DarkApps"), (unsigned int)snap->appsLight);
-		WriteIniUInt(iniPath, TEXT("Theme"), TEXT("DarkColorPrevalence"), (unsigned int)snap->colorPrevalence);
+		WriteIniUInt(iniPath, TEXT("Theme"), TEXT("DarkSystem"), (unsigned int)clean.systemLight);
+		WriteIniUInt(iniPath, TEXT("Theme"), TEXT("DarkApps"), (unsigned int)clean.appsLight);
+		WriteIniUInt(iniPath, TEXT("Theme"), TEXT("DarkColorPrevalence"), (unsigned int)clean.colorPrevalence);
 	}
 }
 
@@ -2339,43 +2320,40 @@ BOOL SetLightDark(DWORD light)
 		ThemeSnapshot curSnap = { TRUE, curSys ? 1U : 0U, curApps ? 1U : 0U, (hasCurPrev && curPrev) ? 1U : 0U };
 		if (light)
 		{
-			// 当前在深色侧 -> 切去浅色前保存深色快照（仅内容变化时落盘）
-			if (curSnap.appsLight == 0 && (!gDarkSnapshot.valid ||
-				gDarkSnapshot.systemLight != curSnap.systemLight ||
-				gDarkSnapshot.appsLight != curSnap.appsLight ||
-				gDarkSnapshot.colorPrevalence != curSnap.colorPrevalence))
+			// 当前在深色侧 -> 切去浅色前仅在确实是纯深色（sys=0, apps=0）时保存深色主题色偏好
+			if (curSnap.appsLight == 0 && curSnap.systemLight == 0)
 			{
-				gDarkSnapshot = curSnap;
-				SaveThemeSnapshot(FALSE, &gDarkSnapshot);
+				SanitizeThemeSnapshot(FALSE, &curSnap);
+				if (!gDarkSnapshot.valid ||
+					gDarkSnapshot.systemLight != curSnap.systemLight ||
+					gDarkSnapshot.appsLight != curSnap.appsLight ||
+					gDarkSnapshot.colorPrevalence != curSnap.colorPrevalence)
+				{
+					gDarkSnapshot = curSnap;
+					SaveThemeSnapshot(FALSE, &gDarkSnapshot);
+				}
 			}
 		}
 		else
 		{
-			// 当前在浅色侧 -> 切去深色前保存浅色快照（保留深色任务栏+浅色应用等自定义组合）
-			if (curSnap.appsLight == 1 && (!gLightSnapshot.valid ||
-				gLightSnapshot.systemLight != curSnap.systemLight ||
-				gLightSnapshot.appsLight != curSnap.appsLight ||
-				gLightSnapshot.colorPrevalence != curSnap.colorPrevalence))
+			// 当前在浅色侧 -> 切去深色前保存浅色快照，并强制清洗（浅色任务栏不允许带主题色）
+			if (curSnap.appsLight == 1)
 			{
-				gLightSnapshot = curSnap;
-				SaveThemeSnapshot(TRUE, &gLightSnapshot);
+				SanitizeThemeSnapshot(TRUE, &curSnap);
+				if (!gLightSnapshot.valid ||
+					gLightSnapshot.systemLight != curSnap.systemLight ||
+					gLightSnapshot.appsLight != curSnap.appsLight ||
+					gLightSnapshot.colorPrevalence != curSnap.colorPrevalence)
+				{
+					gLightSnapshot = curSnap;
+					SaveThemeSnapshot(TRUE, &gLightSnapshot);
+				}
 			}
 		}
 	}
 
 	ThemeSnapshot target = light ? gLightSnapshot : gDarkSnapshot;
-	// 防止手动改动后两份快照的 appsLight 撞成一样导致按不动
-	if (light && target.appsLight != 1)
-	{
-		target.systemLight = 1;
-		target.appsLight = 1;
-		target.colorPrevalence = 0;
-	}
-	else if (!light && target.appsLight != 0)
-	{
-		target.systemLight = 0;
-		target.appsLight = 0;
-	}
+	SanitizeThemeSnapshot(light ? TRUE : FALSE, &target);
 
 	HKEY hKey = NULL;
 	LSTATUS lErrorCode = RegOpenKeyEx(hKeyMain, subKey, 0, KEY_SET_VALUE, &hKey);
@@ -2470,17 +2448,15 @@ void ToggleDarkLight(BOOL notify)
 {
 	_tprintf(TEXT("ToggleDarkLight()...\n"));
 	int isLight = IsLight();
-	if (isLight == 0)		// dark
+	if (isLight == 0)		// dark -> light
 	{
 		_tprintf(TEXT("...isLight=FALSE, setting: light\n"));
-		if (notify) Notify(TEXT("已切换到浅色模式。"));
-		SetLightDark(1);
+		if (SetLightDark(1) && notify) Notify(TEXT("已切换到浅色模式。"));
 	}
-	else if (isLight == 1)	// light
+	else if (isLight == 1)	// light -> dark
 	{
 		_tprintf(TEXT("...isLight=TRUE, setting: dark\n"));
-		if (notify) Notify(TEXT("已切换到深色模式。"));
-		SetLightDark(0);
+		if (SetLightDark(0) && notify) Notify(TEXT("已切换到深色模式。"));
 	}
 	else
 	{
@@ -2499,6 +2475,22 @@ void DumpDebug(FILE *file)
 	_ftprintf(file, TEXT("Version=%d.%d.%d.%d\n"), gVersion[0], gVersion[1], gVersion[2], gVersion[3]);
 	_ftprintf(file, TEXT("ConfigIniPath=%s\n"), iniPath);
 	_ftprintf(file, TEXT("IsLight=%d\n"), IsLight());
+	{
+		const TCHAR *pKey = TEXT("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+		DWORD sysL = (DWORD)-1, appsL = (DWORD)-1, prev = (DWORD)-1;
+		DWORD cb = sizeof(DWORD);
+		RegGetValue(HKEY_CURRENT_USER, pKey, TEXT("SystemUsesLightTheme"), RRF_RT_REG_DWORD, NULL, &sysL, &cb);
+		cb = sizeof(DWORD);
+		RegGetValue(HKEY_CURRENT_USER, pKey, TEXT("AppsUseLightTheme"), RRF_RT_REG_DWORD, NULL, &appsL, &cb);
+		cb = sizeof(DWORD);
+		RegGetValue(HKEY_CURRENT_USER, pKey, TEXT("ColorPrevalence"), RRF_RT_REG_DWORD, NULL, &prev, &cb);
+		LoadThemeSnapshots();
+		_ftprintf(file, TEXT("RegSystemUsesLightTheme=%lu\n"), (unsigned long)sysL);
+		_ftprintf(file, TEXT("RegAppsUseLightTheme=%lu\n"), (unsigned long)appsL);
+		_ftprintf(file, TEXT("RegColorPrevalence=%lu\n"), (unsigned long)prev);
+		_ftprintf(file, TEXT("SnapLight=valid:%d sys:%lu apps:%lu prev:%lu\n"), gLightSnapshot.valid ? 1 : 0, (unsigned long)gLightSnapshot.systemLight, (unsigned long)gLightSnapshot.appsLight, (unsigned long)gLightSnapshot.colorPrevalence);
+		_ftprintf(file, TEXT("SnapDark=valid:%d sys:%lu apps:%lu prev:%lu\n"), gDarkSnapshot.valid ? 1 : 0, (unsigned long)gDarkSnapshot.systemLight, (unsigned long)gDarkSnapshot.appsLight, (unsigned long)gDarkSnapshot.colorPrevalence);
+	}
 	_ftprintf(file, TEXT("Portable=%d\n"), gbPortable ? 1 : 0);
 	_ftprintf(file, TEXT("AutoStart=%d\n"), gbPortable ? 0 : (AutoStart(false, false) ? 1 : 0));
 	_ftprintf(file, TEXT("HasConsole=%d\n"), gbHasConsole ? 1 : 0);
