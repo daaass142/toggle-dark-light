@@ -1,6 +1,6 @@
 ﻿<!-- Change the Product/@Id on any installation file changes. Modify the Product Version for any minor changes. -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
-	<Package Name="Toggle Dark-Light Mode" UpgradeCode="9bf9dd6a-aced-4905-98db-3572c6699b8d" Language="1033" Version="!(bind.FileVersion.toggleEXE)" Manufacturer="danielgjackson" InstallerVersion="200" Scope="perUser"><!-- "perMachine" / "perUser" -->
+	<Package Name="深色/浅色模式切换" UpgradeCode="9bf9dd6a-aced-4905-98db-3572c6699b8d" Language="2052" Version="!(bind.FileVersion.toggleEXE)" Manufacturer="danielgjackson" InstallerVersion="200" Scope="perUser"><!-- "perMachine" / "perUser" -->
 
 		<MajorUpgrade AllowDowngrades="yes" /><!-- AllowSameVersionUpgrades="yes" -->
 		
@@ -14,7 +14,7 @@
 		<util:CloseApplication Id="CloseToggle" Target="toggle.exe" CloseMessage="yes" RebootPrompt="no" Condition="Installed" />
 
 		<!-- Run on exit -->
-		<Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Toggle Dark-Light Mode" />
+		<Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="启动深色/浅色模式切换" />
 		<Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
 		<Property Id="WixShellExecTarget" Value="[#toggleEXE]" />
 		<CustomAction Id="LaunchApplication" DllEntry="WixShellExec" Impersonate="yes" BinaryRef="Wix4UtilCA_X86" />
@@ -30,12 +30,12 @@
 		<Icon Id="toggle.exe" SourceFile="toggle.exe" />
 		
 		<!-- Main settings -->
-		<Feature Id="Complete" Level="1" AllowAdvertise="no" Display="expand" ConfigurableDirectory="INSTALLDIR" Title="Toggle Dark-Light Mode Application" Description="Toggle Dark-Light Mode application program file (required)." AllowAbsent="no">
+		<Feature Id="Complete" Level="1" AllowAdvertise="no" Display="expand" ConfigurableDirectory="INSTALLDIR" Title="深色/浅色模式切换应用程序" Description="深色/浅色模式切换应用程序主程序（必需）。" AllowAbsent="no">
 			<ComponentRef Id="MainExecutable" />
-			<Feature Id="ProgramShortcut" Level="2" AllowAdvertise="no" Title="Start Menu Shortcut" Description="Start Menu entry to launch Toggle Dark-Light Mode.">
+			<Feature Id="ProgramShortcut" Level="2" AllowAdvertise="no" Title="开始菜单快捷方式" Description="在开始菜单中创建用于启动深色/浅色模式切换的快捷方式。">
 				<ComponentRef Id="ProgramMenuDir" />
 			</Feature>
-			<Feature Id="ProgramAutostart" Level="3" AllowAdvertise="no" Title="Auto-Start at user log-in" Description="Each time the user logs-in, automatically start Toggle Dark-Light Mode.">
+			<Feature Id="ProgramAutostart" Level="3" AllowAdvertise="no" Title="登录时自动启动" Description="每次用户登录时自动启动深色/浅色模式切换。">
 				<ComponentRef Id="Autostart" />
 			</Feature>
 		</Feature>
@@ -60,7 +60,7 @@
 					<Component Id="MainExecutable" Guid="e1111df2-0c33-4671-9fe2-8f7988a9fe24">
 						<RegistryValue Root="HKCU" Key="SOFTWARE\danielgjackson\Toggle Dark-Light Mode" Type="string" Name="MainExecutable" Value="-" KeyPath="yes" />
 						<File Id="toggleEXE" Name="toggle.exe" Source="toggle.exe" Vital="yes"> <!--  KeyPath="yes" -->
-							<Shortcut Id="startmenuToggle" Directory="ProgramMenuDir" Name="Toggle Dark-Light Mode" WorkingDirectory="INSTALLDIR" Icon="toggle.exe" IconIndex="0" /> <!-- Advertise="yes" -->
+							<Shortcut Id="startmenuToggle" Directory="ProgramMenuDir" Name="深色/浅色模式切换" WorkingDirectory="INSTALLDIR" Icon="toggle.exe" IconIndex="0" /> <!-- Advertise="yes" -->
 						</File>
 						<RemoveFolder Id="INSTALLDIR" On="uninstall" />
 					</Component>
